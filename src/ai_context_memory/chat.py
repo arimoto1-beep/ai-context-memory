@@ -38,6 +38,8 @@ from .confirmation import (
     resolution_problem,
     snapshot,
 )
+from . import decisions as decision_memory
+from .decisions import DecisionError
 from .history import HistoryError, append_history, load_history
 from .llm import LLMError, format_attribute_list
 from .memory import (
@@ -152,6 +154,20 @@ class Retrieval:
     # MVP15: 最後に使った長期記憶の検索語が、現在値か保留に一致した属性（一致の順）。抽出AIへ値を渡す属性の候補
     query_attributes: list = field(default_factory=list)
     status: dict = None  # 回答AIへ渡す検索の状態（llm.format_retrieval_status）。検索を始めていなければ None
+    # MVP16: 回答AIへ渡す現在のプロジェクトの判断（ChatSession.decision_context）。判断の記憶を使わないセッションでは None
+    decisions: dict = None
+
+
+@dataclass
+class DecisionResult:
+    """判断の確認・取り消しで、y/N の入力を1つ受け取った結果。status は ConfirmationResult と同じ値を使う。"""
+
+    status: str  # applied / declined / rejected / failed
+    kind: str  # confirm / revert
+    target_id: str  # 確認待ちの ID（dp…）か、取り消す登録・変更の ID（dc…）
+    reason: str = None  # 実行しなかった理由
+    event: dict = None  # 追記したイベント
+    warnings: list = field(default_factory=list)
 
 
 # 保留の確認の1ステップの結果（ConfirmationResult.status）
@@ -204,6 +220,8 @@ class ChatSession:
         memory_pending_path=None,
         memory_confirmations_path=None,
         memory_reverts_path=None,
+        decision_path=None,
+        project=None,
     ):
         """history_path へは会話原文を追記するだけで、読み戻さない。
 
@@ -219,6 +237,9 @@ class ChatSession:
         memory_reverts_path を渡すと、確定の取り消し（/revert）を使えるようにし、取り消しログを読み込む。
         確認と同じく、変更計画を書いたまま結果が書かれていない取り消しを、会話を始める前に片付ける
         （片付けられなければ RevertError で起動を止める）。
+        decision_path を渡すと、判断の記憶（MVP16）を使う。project は、判断を記録・参照するプロジェクトの名前で、
+        呼び出し側（CLI では環境変数 ACM_PROJECT）が決める。None はプロジェクト未指定で、未指定の判断だけを扱う。
+        判断の記憶を読み込めなくても起動は止めず、そのセッションでは判断を書き込まない（decision_problem）。
         """
         self.llm = llm
         self.history_path = history_path
@@ -252,8 +273,30 @@ class ChatSession:
         # 反映の途中で失敗して復旧できなかったときの理由。設定されている間は長期状態を書き換えない
         self.write_blocked = None
         self.turn = 0  # 入力のターンの番号（AI呼び出しの記録に付ける）
+        self.turn_started_at = None  # 現在の入力を受け付けた日時（判断の記憶の発言日時）
+        self.decision_path = decision_path
+        self.project = project
+        self.decision_problem = None  # 判断の記憶を読み込めなかった理由（読み込めたら None）
+        self.decision_write_blocked = None  # 判断の記憶の追記が途中で失敗し、取り除けなかったときの理由
+        self.prepared_decision = None  # 判断の確認・取り消しの内容を決め、出力の成功を待っている
+        self.awaiting_decision = None  # 判断の確認・取り消しの y/N を待っている
+        self.decision_incomplete = None  # 判断の記憶の末尾に、書き込み途中の記録が残っている（書き込みを止める）
         self.last_extraction_view = None  # 直近の update_memory_state で抽出AIへ渡した範囲（structured_memory.extraction_view）
         self.startup_messages = []
+        if decision_path:
+            # 前回の書き込み途中で止まった末尾（改行の無い最後の部分）は適用せず、別のファイルへ退避して取り除く
+            try:
+                aside = decision_memory.repair_incomplete_tail(
+                    decision_path, timestamp_now().replace(":", "").replace("+", "_")
+                )
+            except DecisionError as e:
+                self.startup_messages.append(f"判断の記憶: {e}")
+            else:
+                if aside:
+                    self.startup_messages.append(
+                        f"判断の記憶の末尾に、書き込みが完了していない記録がありました。適用せず {aside} に退避しました"
+                    )
+            self._decision_state()
         if memory_confirmations_path and memory_state_path and memory_pending_path:
             self._recover_confirmations()
         if self._revert_ready():
@@ -262,6 +305,8 @@ class ChatSession:
     def begin_turn(self):
         """入力1つの処理を始める。ターンの番号を進め、AI呼び出しの記録に付けられるようにする。"""
         self.turn += 1
+        # 判断の記憶を使うセッションだけ記録する（使わないセッションの時刻の取り方は変えない）
+        self.turn_started_at = timestamp_now() if self.decision_path else None
         if hasattr(self.llm, "turn"):
             self.llm.turn = self.turn
 
@@ -1066,6 +1111,20 @@ class ChatSession:
         return result
 
     def retrieve(self, user_text):
+        """_retrieve の結果に、現在のプロジェクトの判断（decision_context）を付けて返す（MVP16）。
+
+        判断の記憶のうち有効な判断は検索によらず渡す。終了・変更された判断は、このターンの検索語でも探す。
+        """
+        result = self._retrieve(user_text)
+        if self.decision_path:
+            queries = [q for queries, _ in result.search_log for q in queries]
+            queries += [q for queries, _ in result.memory_history_log for q in queries]
+            result.decisions = self.decision_context(queries, self._other_records(result.memories))
+            if result.decisions["status"] != "available":
+                result.warnings.append(f"判断の記憶を参照できませんでした: {self.decision_problem}")
+        return result
+
+    def _retrieve(self, user_text):
         """ユーザー発話に答えるために必要な長期記憶と2つの変更履歴を検索し、Retrieval を返す。
 
         どれを検索するかと検索語はLLMに1回の検索プランで考えさせ、検索と回数の制御はここで行う。
@@ -1121,7 +1180,7 @@ class ChatSession:
             "memory_events": memory_events,
             "pending_items": pending_items,
         }
-        has_long_term = bool(self.memories or self.memory_state or pending_items)
+        has_long_term = bool(self.memories or self.memory_state or pending_items or self._has_decisions())
         if not has_long_term and not events and not memory_events:
             # 検索できるものが無い（読めなかったものは unavailable として伝える）
             result.status = self._retrieval_status(result, "skipped", facts)
@@ -1409,6 +1468,7 @@ class ChatSession:
         recorded=False,
         memory_history_scope=None,
         retrieval_status=None,
+        decision_context=None,
     ):
         """ユーザー発話を履歴に追加し、LLMへ渡して応答を返す。
 
@@ -1429,6 +1489,7 @@ class ChatSession:
                 memory_pending,
                 memory_history_scope,
                 retrieval_status,
+                decision_context,
             )
         except Exception:
             # 失敗した発話を残すとuserが連続するため、履歴を元に戻す（会話原文に保存済みの発話は残す）
@@ -1514,6 +1575,264 @@ class ChatSession:
                     # 現在状態は保存できているので、変更は有効なまま警告だけ返す
                     warnings.append(str(e))
         return changes, warnings
+
+    # --- 判断の記憶（MVP16） ---
+
+    def _decision_state(self):
+        """判断の記憶を読み込んで状態を返す。読めなければ decision_problem を設定して None を返す。
+
+        状態はファイルのイベントから毎回作り直す（このセッションの外で追記されても、古い状態で判断しない）。
+        """
+        try:
+            log = decision_memory.read_log(self.decision_path)
+            state = decision_memory.replay(log["events"])
+        except DecisionError as e:
+            self.decision_problem = str(e)
+            return None
+        self.decision_problem = None
+        # 末尾の書き込み途中の記録は適用しない（完了した行だけの状態を使う）。残っている間は書き込まない
+        self.decision_incomplete = (
+            "判断の記憶の末尾に、書き込みが完了していない記録があります（再起動すると退避して取り除きます）"
+            if log["incomplete_tail"] is not None
+            else None
+        )
+        state["event_count"] = log["transactions"]
+        return state
+
+    def _has_decisions(self):
+        if not self.decision_path:
+            return False
+        state = self._decision_state()
+        return state is None or bool(decision_memory.project_decisions(state, self.project))
+
+    def decision_context(self, queries=(), others=()):
+        """回答AI・抽出AIへ渡す、現在のプロジェクトの判断（decisions.select_for_prompt）。
+
+        others は、ほかの記憶領域の項目（作業記憶・このターンで取得した従来形式の記憶）。終了・変更された判断と
+        同じ発言から作られた項目を stale_records として示す。読み込めなければ {"status": "unavailable"}（判断が無いとは扱わない）。
+        """
+        state = self._decision_state()
+        if state is None:
+            return {"status": "unavailable", "project": self.project}
+        return {"status": "available", **decision_memory.select_for_prompt(state, self.project, queries, others)}
+
+    def _other_records(self, memories=()):
+        """判断と照らし合わせる、ほかの記憶領域の項目（作業記憶の全項目と、取得した従来形式の記憶）。"""
+        records = [
+            {"source": "working memory", "field": field, "text": item.get("text"), "evidence": item.get("evidence")}
+            for field, items in (self.working_memory or {}).items()
+            for item in items
+        ]
+        records += [{"source": "retrieved memories", "text": m.get("text"), "evidence": m.get("evidence")} for m in memories]
+        return records
+
+    def _decision_write_problem(self):
+        if not self.decision_path:
+            return "判断の記憶の保存先が設定されていません"
+        if self.decision_write_blocked:
+            return f"判断の記憶の書き込みを停止しています（{self.decision_write_blocked}）。再起動してください"
+        if self.decision_incomplete:
+            return self.decision_incomplete
+        return None
+
+    def _append_decisions(self, events):
+        """判断の記憶へイベントをまとめて追記する。途中まで書いた行を取り除けなければ、以後は書き込まない。"""
+        try:
+            decision_memory.append_events(self.decision_path, events)
+        except PartialWriteError as e:
+            self.decision_write_blocked = str(e)
+            raise DecisionError(f"判断の記憶を保存できませんでした: {e}") from e
+
+    def update_decisions(self, user_text):
+        """ユーザー発話から判断の候補を提案させ、検証して記録し、(追記したイベント, 警告メッセージ) を返す。
+
+        抽出AIへ渡すのは、現在のプロジェクトの判断（有効・確認待ち・最近終わったもの、上限つき）、
+        直前のユーザー発言（MAX_RECENT_UTTERANCES 件まで、1つあたり MAX_UTTERANCE_CHARS 文字まで。AIの応答は渡さない）、
+        現在の発言だけ。根拠は現在の発言にある部分だけを認める（直前の発言は指示語の特定にだけ使う）。
+        失敗しても例外にはせず、警告として返す（会話本体を止めないため）。
+        """
+        if not self.decision_path:
+            return [], []
+        problem = self._decision_write_problem()
+        if problem:
+            return [], [problem]
+        state = self._decision_state()
+        if state is None:
+            return [], [f"判断の記憶を読み込めないため、判断を記録しませんでした: {self.decision_problem}"]
+        context = {"status": "available", **decision_memory.select_for_prompt(state, self.project)}
+        recent = [decision_memory._truncate(t) for t in decision_memory.recent_user_texts(self.messages)]
+        try:
+            raw = self.llm.extract_decisions(user_text, context, recent)
+            candidates, recovered = decision_memory.parse_candidates(raw)
+        except (LLMError, DecisionError) as e:
+            return [], [f"判断を抽出できませんでした: {e}"]
+        warnings = ["判断の抽出結果にJSON以外の前置きがあったため、末尾のJSONだけを解析しました"] if recovered else []
+        # 直前の発言は、省略前の全文で照合する（省略した部分を根拠にした引用も、発言にあれば認める）
+        full_recent = decision_memory.recent_user_texts(self.messages)
+        events, rejected = decision_memory.plan_extraction(
+            state,
+            self.project,
+            candidates,
+            user_text,
+            full_recent,
+            self.turn_started_at or timestamp_now(),
+            timestamp_now(),
+        )
+        warnings += rejected
+        if not events:
+            return [], warnings
+        fresh = self._decision_state()
+        if fresh is None or fresh["event_count"] != state["event_count"]:
+            return [], warnings + ["判断の記憶がこのターンの間に変更されたため、今回の判断は記録しませんでした"]
+        try:
+            self._append_decisions(events)
+        except DecisionError as e:
+            return [], warnings + [str(e)]
+        return events, warnings
+
+    def decision_overview(self):
+        """現在のプロジェクトの判断の一覧（登録順）。読めなければ DecisionError。"""
+        state = self._decision_state()
+        if state is None:
+            raise DecisionError(f"判断の記憶を読み込めません: {self.decision_problem}")
+        return decision_memory.project_decisions(state, self.project), state
+
+    def decision_proposals_overview(self):
+        """現在のプロジェクトの確認待ちと、確定できない理由（できれば None）。"""
+        if not self.decision_path:
+            return []
+        state = self._decision_state()
+        if state is None:
+            raise DecisionError(f"判断の記憶を読み込めません: {self.decision_problem}")
+        return [(p, decision_memory.proposal_problem(state, p)) for p in decision_memory.open_proposals(state, self.project)]
+
+    def decision_revert_overview(self):
+        """現在のプロジェクトの、取り消していない判断の登録・変更（新しい順）と、取り消せない理由。"""
+        if not self.decision_path:
+            return []
+        state = self._decision_state()
+        if state is None:
+            raise DecisionError(f"判断の記憶を読み込めません: {self.decision_problem}")
+        changes = [
+            c for c in state["changes"].values() if c.get("project") == self.project and not c["reverted_by"]
+        ]
+        return [
+            (c, decision_memory.change_revert_problem(state, c["change_id"]), decision_memory.describe_revert(state, c["change_id"]))
+            for c in reversed(changes)
+        ]
+
+    def start_decision_confirmation(self, proposal_id):
+        """確認待ち（dp…）の確定を始める。表示する文面を返し、出力が終わったら mark_decision_presented を呼ぶ。
+
+        AI は呼ばない。表示した内容をそのまま実行するかを y/N で尋ねる（値の置き換えではなく、判断の終了・置き換え・訂正）。
+        """
+        return self._prepare_decision("confirm", proposal_id)
+
+    def start_decision_revert(self, change_id):
+        """判断の登録・変更（dc…）の取り消しを始める。表示する文面を返す。"""
+        return self._prepare_decision("revert", change_id)
+
+    def _prepare_decision(self, kind, target_id):
+        self.prepared_decision = None
+        problem = self._decision_write_problem()
+        if problem:
+            raise DecisionError(problem)
+        state = self._decision_state()
+        if state is None:
+            raise DecisionError(f"判断の記憶を読み込めません: {self.decision_problem}")
+        if kind == "confirm":
+            proposal = state["proposals"].get(target_id)
+            if proposal is None or proposal.get("project") != self.project:
+                raise DecisionError(f"このプロジェクトに {target_id} という確認待ちの判断はありません")
+            problem = decision_memory.proposal_problem(state, proposal)
+            if problem:
+                raise DecisionError(f"{target_id} は確認できません: {problem}")
+            lines = decision_memory.describe_proposal(state, proposal)
+            prompt = "実行しますか？（y/N）"
+        else:
+            change = state["changes"].get(target_id)
+            if change is None or change.get("project") != self.project:
+                raise DecisionError(f"このプロジェクトに {target_id} という判断の登録・変更はありません")
+            problem = decision_memory.change_revert_problem(state, target_id)
+            if problem:
+                raise DecisionError(f"{target_id} は取り消せません: {problem}")
+            lines = [decision_memory.describe_revert(state, target_id)]
+            prompt = "取り消しますか？（y/N）"
+        presented = "\n".join([*lines, prompt])
+        self.prepared_decision = {
+            "kind": kind,
+            "target_id": target_id,
+            "presented": presented,
+            "event_count": state["event_count"],
+        }
+        return {"lines": lines, "prompt": prompt}
+
+    def abandon_prepared_decision(self):
+        self.prepared_decision = None
+
+    def mark_decision_presented(self):
+        """表示が終わった確認・取り消しを、y/N の待ち状態にする。会話原文へ表示した文面を残す。"""
+        prepared, self.prepared_decision = self.prepared_decision, None
+        if prepared is None:
+            raise DecisionError("表示した確認がありません")
+        error = self._append_conversation(
+            {"role": "assistant", "content": prepared["presented"], "decision_operation": prepared["kind"], "decision_ref": prepared["target_id"]}
+        )
+        if error:
+            raise DecisionError(f"確認の文面を会話原文へ保存できませんでした: {error}")
+        self.awaiting_decision = prepared
+
+    def cancel_decision(self, reason):
+        """y/N を待っている判断の確認・取り消しをやめる。何も変えない。"""
+        waiting, self.awaiting_decision = self.awaiting_decision, None
+        self.prepared_decision = None
+        if waiting:
+            return [f"判断の{'確認' if waiting['kind'] == 'confirm' else '取り消し'} {waiting['target_id']} を中止しました（{reason}）。何も変更していません"]
+        return []
+
+    def approve_decision(self, user_text):
+        """y/N の入力を受け取り、y なら確認待ちを確定する、または登録・変更を取り消す。DecisionResult を返す。
+
+        表示した後に判断の記憶が変わっていたら実行しない。入力は会話原文に残し、保存できなければ実行しない。
+        """
+        waiting, self.awaiting_decision = self.awaiting_decision, None
+        kind, target_id = waiting["kind"], waiting["target_id"]
+        error = self._append_conversation(
+            {"role": "user", "content": user_text, "decision_operation": kind, "decision_ref": target_id}
+        )
+        if error:
+            return DecisionResult(CONFIRMATION_FAILED, kind, target_id, reason=f"入力を会話原文へ保存できませんでした: {error}")
+        if user_text.strip() not in APPROVAL_INPUTS:
+            return DecisionResult(CONFIRMATION_DECLINED, kind, target_id)
+        problem = self._decision_write_problem()
+        if problem:
+            return DecisionResult(CONFIRMATION_FAILED, kind, target_id, reason=problem)
+        state = self._decision_state()
+        if state is None:
+            return DecisionResult(CONFIRMATION_FAILED, kind, target_id, reason=f"判断の記憶を読み込めません: {self.decision_problem}")
+        if state["event_count"] != waiting["event_count"]:
+            return DecisionResult(CONFIRMATION_REJECTED, kind, target_id, reason="表示した後に判断の記憶が変更されています")
+        now = timestamp_now()
+        try:
+            if kind == "confirm":
+                event = decision_memory.plan_confirmation(state, target_id, user_text.strip(), waiting["presented"], now)
+            else:
+                problem = decision_memory.change_revert_problem(state, target_id)
+                if problem:
+                    raise DecisionError(problem)
+                revert_id = decision_memory._next_id("dr", list(state["reverts"]))
+                event = decision_memory.plan_revert(state, target_id, revert_id, now)
+                event["presented"] = waiting["presented"]
+                event["approval_input"] = user_text.strip()
+            # 追記する前に、適用できることを確かめる
+            decision_memory.replay([*decision_memory.load_events(self.decision_path), event])
+        except DecisionError as e:
+            return DecisionResult(CONFIRMATION_REJECTED, kind, target_id, reason=str(e))
+        try:
+            self._append_decisions([event])
+        except DecisionError as e:
+            return DecisionResult(CONFIRMATION_FAILED, kind, target_id, reason=str(e))
+        return DecisionResult(CONFIRMATION_APPLIED, kind, target_id, event=event)
 
     def _store_problem(self):
         """保存されている現在値が、このセッションの持っている現在値と同じかを確かめる。同じなら None、違えば理由。

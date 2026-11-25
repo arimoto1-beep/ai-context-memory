@@ -12,7 +12,9 @@ from .chat import (
     CONFIRMATION_NOT_AN_ANSWER,
     ChatSession,
 )
+from . import decisions as decision_memory
 from .confirmation import QUESTION_SOURCE_PENDING, ConfirmationError
+from .decisions import DecisionError
 from .history import HistoryError
 from .llm import ClaudeCLI, LLMError
 from .memory import MemoryStoreError
@@ -45,18 +47,21 @@ DEFAULT_MEMORY_CONFIRMATIONS_FILE = Path("data") / "long_term_memory_confirmatio
 DEFAULT_MEMORY_REVERTS_FILE = Path("data") / "long_term_memory_reverts.jsonl"
 # AI呼び出しごとの記録（役割・入力文字数・usage・時間・成否）。プロンプトや応答の本文は含めない
 DEFAULT_AI_CALL_LOG_FILE = Path("data") / "ai_calls.jsonl"
+# MVP16: 判断の記憶（追記だけのイベントログ）
+DEFAULT_DECISIONS_FILE = Path("data") / "decisions.jsonl"
 
 # 保留の確認と、確定の取り消しのコマンド。これ以外の「/」で始まる入力は、これまでどおり通常の発言として扱う
 COMMAND_PENDING = "/pending"
 COMMAND_CONFIRM = "/confirm"
 COMMAND_CANCEL = "/cancel"
 COMMAND_REVERT = "/revert"
+COMMAND_DECISIONS = "/decisions"
 
 
 def parse_command(user_text):
     """確認・取り消しのコマンドなら (コマンド, 引数か None) を、そうでなければ None を返す。"""
     parts = user_text.split()
-    if parts[0] in (COMMAND_PENDING, COMMAND_CONFIRM, COMMAND_REVERT) and len(parts) <= 2:
+    if parts[0] in (COMMAND_PENDING, COMMAND_CONFIRM, COMMAND_REVERT, COMMAND_DECISIONS) and len(parts) <= 2:
         return parts[0], parts[1] if len(parts) == 2 else None
     if parts[0] == COMMAND_CANCEL and len(parts) == 1:
         return parts[0], None
@@ -70,18 +75,31 @@ def run(session, input_fn=input, output_fn=print):
             user_text = input_fn("\nあなた> ").strip()
         except (EOFError, KeyboardInterrupt):
             output_fn("")
-            for warning in session.cancel_confirmation("入力が終了しました") + session.cancel_revert("入力が終了しました"):
+            for warning in (
+                session.cancel_confirmation("入力が終了しました")
+                + session.cancel_revert("入力が終了しました")
+                + session.cancel_decision("入力が終了しました")
+            ):
                 output_fn(f"[警告] {warning}")
             break
 
         if not user_text:
             continue
         if user_text.lower() in EXIT_COMMANDS:
-            for warning in session.cancel_confirmation("終了しました") + session.cancel_revert("終了しました"):
+            for warning in (
+                session.cancel_confirmation("終了しました")
+                + session.cancel_revert("終了しました")
+                + session.cancel_decision("終了しました")
+            ):
                 output_fn(f"[警告] {warning}")
             break
 
         session.begin_turn()
+        if session.awaiting_decision:
+            # 判断の確認・取り消しの実行前の確認。y 以外の入力（コマンドを含む）は、すべて「実行しない」
+            report_decision(session.approve_decision(user_text), output_fn)
+            continue
+
         if session.awaiting_revert:
             # 取り消しの実行前の確認。y 以外の入力（コマンドを含む）は、すべて「実行しない」
             report_revert(session.approve_revert(user_text), output_fn)
@@ -125,13 +143,28 @@ def run_command(session, command, output_fn):
     if name == COMMAND_CANCEL:
         output_fn("[確認] 確認中ではありません")
         return
+    if name == COMMAND_DECISIONS:
+        for line in format_decisions_overview(session, argument):
+            output_fn(line)
+        return
     if name == COMMAND_PENDING:
         lines = format_pending_details(session, argument) if argument else format_pending_overview(session)
+        if not argument and session.decision_path:
+            lines = lines + format_decision_proposals(session)
         for line in lines:
             output_fn(line)
         return
     if name == COMMAND_REVERT:
+        if argument and decision_memory.CHANGE_ID_PATTERN.fullmatch(argument):
+            run_decision_operation(session, "revert", argument, output_fn)
+            return
         run_revert(session, argument, output_fn)
+        if argument is None and session.decision_path:
+            for line in format_decision_revert_overview(session):
+                output_fn(line)
+        return
+    if argument and decision_memory.PROPOSAL_ID_PATTERN.fullmatch(argument):
+        run_decision_operation(session, "confirm", argument, output_fn)
         return
     if argument is None:
         output_fn("[確認] 確認する保留の ID を指定してください（例: /confirm p001）。一覧は /pending")
@@ -161,6 +194,173 @@ def run_command(session, command, output_fn):
         return
     for warning in warnings:
         output_fn(f"[警告] {warning}")
+
+
+def run_decision_operation(session, kind, target_id, output_fn):
+    """/confirm dp…（確認待ちの判断の確定）と /revert dc…（判断の登録・変更の取り消し）。AI は呼ばない。"""
+    label = "判断の確認" if kind == "confirm" else "判断の取り消し"
+    try:
+        if kind == "confirm":
+            started = session.start_decision_confirmation(target_id)
+        else:
+            started = session.start_decision_revert(target_id)
+    except DecisionError as e:
+        output_fn(f"[{label}] {e}")
+        return
+    try:
+        for line in started["lines"]:
+            output_fn(f"[{label}] {line}")
+        output_fn(f"[{label}] {started['prompt']}")
+    except BaseException:
+        # 出力できなかった文面は表示済みにせず、y/N も待たない
+        session.abandon_prepared_decision()
+        raise
+    try:
+        session.mark_decision_presented()
+    except DecisionError as e:
+        output_fn(f"[{label}] {e}。次の入力は承認として扱いません")
+
+
+def report_decision(result, output_fn):
+    """判断の確認・取り消しの y/N の結果を表示する。"""
+    label = "判断の確認" if result.kind == "confirm" else "判断の取り消し"
+    for warning in result.warnings:
+        output_fn(f"[警告] {warning}")
+    if result.status == CONFIRMATION_APPLIED:
+        event = result.event
+        if result.kind == "confirm":
+            output_fn(
+                f"[判断] {event['target_decision_id']} を{decision_memory.OPERATION_LABELS[event['operation']]}しました"
+                f"（{event['change_id']}、{result.target_id} を確定。/revert {event['change_id']} で取り消せます）"
+            )
+        else:
+            output_fn(f"[判断] {event['change_id']} を取り消しました（{event['revert_id']}）")
+    elif result.status == CONFIRMATION_DECLINED:
+        if result.kind == "confirm":
+            # n は確認の中断で、提案の却下ではない（却下の操作はまだ無い）
+            output_fn(f"[{label}] 実行しませんでした。{result.target_id} は確認待ちのまま残ります（却下ではありません）")
+        else:
+            output_fn(f"[{label}] 取り消しませんでした。{result.target_id} はそのままです")
+    else:
+        output_fn(f"[{label}] 実行しませんでした: {result.reason}")
+
+
+def format_decision_events(events):
+    """1つの発言から記録した判断のイベントを表示用の行にする。"""
+    lines = []
+    for event in events:
+        if event["event"] == decision_memory.EVENT_ADD:
+            state = "確認待ちで登録" if event["status"] == decision_memory.STATUS_PENDING else "登録"
+            lines.append(f"[判断] {event['decision_id']} を{state}（{event['change_id']}）: {event['statement']}")
+            details = [
+                f"{label}: {value}"
+                for label, value in (
+                    ("理由", event.get("reason")),
+                    ("対象", ", ".join(event.get("targets") or [])),
+                    ("時期の表現", event.get("effective_text")),
+                )
+                if value
+            ]
+            if not event.get("reason"):
+                details.insert(0, "理由: 記録なし")
+            lines.append(f"[判断]   {' / '.join(details)}")
+        elif event["event"] == decision_memory.EVENT_CHANGE:
+            operation = decision_memory.OPERATION_LABELS[event["operation"]]
+            text = f"[判断] {event['target_decision_id']} を{operation}（{event['change_id']}）: 根拠「{event.get('end_evidence')}」"
+            if event.get("new_decision_id"):
+                text += f" → {event['new_decision_id']}"
+            lines.append(text + f"（/revert {event['change_id']} で取り消せます）")
+        elif event["event"] == decision_memory.EVENT_PROPOSE:
+            operation = decision_memory.OPERATION_LABELS[event["operation"]]
+            lines.append(
+                f"[判断保留] {event['proposal_id']}: {event['target_decision_id']} の{operation}を確認待ちにしました"
+                f"（{event['hold_reason']}）。/confirm {event['proposal_id']} で確認できます"
+            )
+    return lines
+
+
+def format_decisions_overview(session, decision_id=None):
+    """/decisions（現在のプロジェクトの判断の一覧）と /decisions d…（1件の詳細）。"""
+    if not session.decision_path:
+        return ["[判断] 判断の記憶は使われていません"]
+    project = session.project if session.project is not None else "未指定"
+    try:
+        items, state = session.decision_overview()
+    except DecisionError as e:
+        return [f"[判断] {e}"]
+    if decision_id:
+        decision = next((d for d in items if d["id"] == decision_id), None)
+        if decision is None:
+            return [f"[判断] プロジェクト {project} に {decision_id} という判断はありません"]
+        lines = [f"[判断] {decision['id']}（{decision_memory.STATUS_LABELS[decision['status']]}）{decision['statement']}"]
+        for key in ("reason", "targets", "effective_text", "evidence", "utterance", "context_evidence", "uttered_at",
+                    "recorded_at", "updated_at", "supersedes", "superseded_by", "related"):
+            value = decision.get(key)
+            if isinstance(value, list):
+                value = ", ".join(value)
+            if value:
+                lines.append(f"[判断]   {key}: {value}")
+        # 対象と指示語の引用を、どこで見つけたか（現在の発言・直前の発言・記録済みの判断）
+        for item in decision.get("target_sources") or []:
+            lines.append(f"[判断]   対象「{item['target']}」の出典: {describe_source(item)}")
+        if decision.get("context_source"):
+            lines.append(f"[判断]   指示語の引用の出典: {describe_source(decision['context_source'])}")
+        if decision["end"]:
+            end = decision["end"]
+            lines.append(
+                f"[判断]   {decision_memory.OPERATION_LABELS[end['operation']]}: 根拠「{end.get('end_evidence')}」"
+                f" 理由「{end.get('change_reason') or '記録なし'}」 発言日時 {end.get('uttered_at')} 記録日時 {end.get('recorded_at')}"
+                f"（{'確認で確定' if end.get('mode') == decision_memory.MODE_CONFIRMED else '発言から確定'}、{end.get('change_id')}）"
+            )
+        lines.append(f"[判断]   登録・変更: {', '.join(i for i in decision['change_ids'] if i)}")
+        return lines
+    if not items:
+        return [f"[判断] プロジェクト {project} の判断は記録されていません"]
+    lines = [f"[判断] プロジェクト: {project}"]
+    for decision in items:
+        lines.append(f"[判断] {decision['id']}（{decision_memory.STATUS_LABELS[decision['status']]}）{decision['statement']}")
+    return lines
+
+
+def describe_source(item):
+    if item["source"] == "utterance":
+        return "現在の発言"
+    if item["source"] == "recent_utterance":
+        return f"直前の発言「{item.get('quote')}」"
+    return f"判断 {item.get('decision_id')}"
+
+
+def format_decision_proposals(session):
+    try:
+        overview = session.decision_proposals_overview()
+    except DecisionError as e:
+        return [f"[判断保留] {e}"]
+    if not overview:
+        return ["[判断保留] 確認待ちの判断はありません"]
+    lines = []
+    for proposal, problem in overview:
+        operation = decision_memory.OPERATION_LABELS[proposal["operation"]]
+        lines.append(f"[判断保留] {proposal['proposal_id']} {proposal['target_decision_id']} の{operation} 発言: {proposal.get('evidence')}")
+        if problem:
+            lines.append(f"[判断保留]   確認できません: {problem}")
+        else:
+            lines.append(f"[判断保留]   /confirm {proposal['proposal_id']} で確認できます（{proposal.get('hold_reason')}）")
+    return lines
+
+
+def format_decision_revert_overview(session):
+    try:
+        overview = session.decision_revert_overview()
+    except DecisionError as e:
+        return [f"[判断の取り消し] {e}"]
+    lines = []
+    for change, problem, description in overview:
+        lines.append(f"[判断の取り消し] {change['change_id']} {description}")
+        if problem:
+            lines.append(f"[判断の取り消し]   取り消せません: {problem}")
+        else:
+            lines.append(f"[判断の取り消し]   /revert {change['change_id']} で取り消せます")
+    return lines
 
 
 def run_revert(session, argument, output_fn):
@@ -479,6 +679,7 @@ def normal_turn(session, user_text, output_fn, recorded=False):
             recorded=recorded,
             memory_history_scope=retrieval.memory_history_scope,
             retrieval_status=retrieval.status,
+            decision_context=retrieval.decisions,
         )
     except LLMError as e:
         output_fn(f"[エラー] {e}")
@@ -519,6 +720,17 @@ def normal_turn(session, user_text, output_fn, recorded=False):
     for line in format_memory_state_changes(changes):
         output_fn(f"[長期状態] {line}")
     for line in format_memory_pending_changes(changes):
+        output_fn(line)
+    for warning in warnings:
+        output_fn(f"[警告] {warning}")
+
+    # 判断の抽出も同様に、失敗しても警告だけで続行する（MVP16）
+    try:
+        events, warnings = session.update_decisions(user_text)
+    except KeyboardInterrupt:
+        output_fn("\n[判断の抽出を中断しました]")
+        return
+    for line in format_decision_events(events):
         output_fn(line)
     for warning in warnings:
         output_fn(f"[警告] {warning}")
@@ -649,6 +861,13 @@ def main():
         os.environ.get("ACM_LONG_TERM_MEMORY_CONFIRMATIONS_FILE") or DEFAULT_MEMORY_CONFIRMATIONS_FILE
     )
     memory_reverts_path = Path(os.environ.get("ACM_LONG_TERM_MEMORY_REVERTS_FILE") or DEFAULT_MEMORY_REVERTS_FILE)
+    decision_path = Path(os.environ.get("ACM_DECISIONS_FILE") or DEFAULT_DECISIONS_FILE)
+    try:
+        # 判断を記録・参照するプロジェクト。利用者が環境変数で指定し、AI には推測させない
+        project = decision_memory.project_from_env(os.environ.get("ACM_PROJECT"))
+    except DecisionError as e:
+        print(f"[エラー] {e}")
+        return 1
     llm = ClaudeCLI()
     # AI呼び出しごとの記録の保存先（プロンプトや応答の本文は記録しない）
     llm.call_log_path = Path(os.environ.get("ACM_AI_CALL_LOG_FILE") or DEFAULT_AI_CALL_LOG_FILE)
@@ -664,6 +883,8 @@ def main():
             memory_pending_path,
             memory_confirmations_path,
             memory_reverts_path,
+            decision_path,
+            project,
         )
     except (MemoryStoreError, WorkingMemoryError, StructuredMemoryError) as e:
         print(f"[エラー] {e}")
@@ -684,6 +905,9 @@ def main():
             print(f"長期保留を読み込みました（{unresolved}件）。")
     for message in session.startup_messages:
         print(f"[復旧] {message}")
+    print(f"判断の記憶のプロジェクト: {project if project is not None else '未指定（ACM_PROJECT で指定できます）'}")
+    if session.decision_problem:
+        print(f"[警告] 判断の記憶を読み込めません。このセッションでは判断を記録しません: {session.decision_problem}")
     if count_items(session.working_memory):
         print(f"作業記憶を読み込みました（{count_items(session.working_memory)}項目）。")
     run(session)
