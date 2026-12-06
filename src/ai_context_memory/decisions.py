@@ -156,6 +156,14 @@ def read_log(path):
         return {"events": [], "transactions": 0, "incomplete_tail": None, "complete_size": 0}
     except OSError as e:
         raise DecisionError(f"判断の記憶を読み込めませんでした: {path} ({e})") from e
+    return parse_log(raw, path)
+
+
+def parse_log(raw, path):
+    """読み込み済みのバイト列を、read_log と同じ規則で解析する（MVP17）。
+
+    ファイルを読み直さずに、解析した内容と同じバイト列からハッシュなどを求めるために分けた。path はメッセージにだけ使う。
+    """
     complete_size = raw.rfind(b"\n") + 1
     tail = raw[complete_size:]
     try:
