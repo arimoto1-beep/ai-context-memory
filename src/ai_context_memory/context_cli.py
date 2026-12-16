@@ -1,6 +1,6 @@
 """開発AI向けの読み取り専用 CLI（MVP17）。`acm-context` または `python -m ai_context_memory.context_cli`。
 
-  acm-context context --project P --store FILE [--repo DIR] [--format text|json] [--hook]
+  acm-context context --project P --store FILE [--repo DIR] [--format text|json] [--hook [--on-prompt]]
   acm-context show d003 --project P --store FILE [--format text|json]
   acm-context search WORD... --project P --store FILE [--format text|json]
   acm-context pending --project P --store FILE [--format text|json]
@@ -14,14 +14,21 @@
 --hook（SessionStart フック用。context の text だけ）: 終了コードは常に 0。取得の失敗・引数の誤り・内部エラーも、
 本文で伝える（Claude Code は、0 以外で終わったフックの出力を開発AIへ渡さないため。docs/mvp-17.md の 2.6）。
 text の context は、フックの出力の上限（10,000 文字）より小さく収める（MAX_TEXT_CHARS）。
+
+--hook --on-prompt（UserPromptSubmit フック用。MVP18）: stdin のフックの入力からセッション記録をたどり、開発AIの
+文脈にある最新のブロックと、いま取得した記録の内容（内容の指紋）が同じなら、確認の1行だけを出す。違う・文脈に無い・
+確かめられないときは、理由の1行と記録の全体を出す。取得に失敗したときは、毎回、失敗のブロックを出す（delivery.py）。
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 
 from . import context as ctx
+from . import delivery
 
 EXIT_OK = 0
 EXIT_NOT_FOUND = 1
@@ -36,6 +43,7 @@ MAX_TEXT_CHARS = 9000
 BUDGET_MARGIN = 300  # 見出しの件数の桁が変わる分などの余裕
 COMPACT_FIELD_CHARS = 80  # 短い形での内容・理由の文字数
 ELIDED_MESSAGE_CHARS = 300  # パスが長すぎるときの説明文の文字数
+FINGERPRINT_RESERVE = 60  # 内容の指紋の行の分（文字数の上限から先に引く）
 
 BEGIN = "<<<ACM-CONTEXT BEGIN"
 END = "<<<ACM-CONTEXT END"
@@ -71,6 +79,7 @@ def build_parser():
     parser.add_argument("--repo", default=None)
     parser.add_argument("--format", choices=["text", "json"], default="text")
     parser.add_argument("--hook", action="store_true")
+    parser.add_argument("--on-prompt", action="store_true")
     return parser
 
 
@@ -225,13 +234,55 @@ def render_context(result, store, repo, budget=MAX_TEXT_CHARS):
         if budget is not None and output_length(text) > budget:
             text = render_failed(result, store, repo, elide=True)
         return text
+    if budget is not None:
+        budget -= FINGERPRINT_RESERVE
     text = render_obtained(result, store, repo)
     if budget is None or output_length(text) <= budget:
-        return text
+        return with_fingerprint(text)
     text = render_obtained(result, store, repo, budget=budget)
     if output_length(text) > budget:
         text = render_obtained(result, store, repo, budget=budget, elide=True)
-    return text
+    return with_fingerprint(text)
+
+
+# --- 内容の指紋（MVP18。UserPromptSubmit で、文脈にあるブロックと内容が同じかを確かめる） ---
+
+FINGERPRINT_LABEL = "内容の指紋: "
+RETRIEVED_LABEL = "取得時点: "
+# 指紋に含めない行：取得するたびに変わる行と、ストア全体の情報（別のプロジェクトの記録が増えても変わる）の行
+VOLATILE_PREFIXES = (RETRIEVED_LABEL, "読み込んだ記録: ", FINGERPRINT_LABEL)
+FINGERPRINT_RE = re.compile(r"^内容の指紋: (acm1:[0-9a-f]{16})$", re.M)
+
+
+def content_fingerprint(block):
+    """ブロックの本文の指紋。取得時点・読み込んだ記録・指紋の行を除き、改行と行末の空白をそろえて求める。
+
+    記録の内容は safe() で1行にされ、行頭が「- 」か空白になるので、記録の内容でこれらの行を作ることはできない。
+    """
+    lines = block.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    body = "\n".join(line.rstrip() for line in lines if not line.startswith(VOLATILE_PREFIXES)).strip("\n")
+    return "acm1:" + hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+def with_fingerprint(text):
+    """取得時点の行の次に、内容の指紋の行を入れる。"""
+    lines = text.split("\n")
+    at = next(n for n, line in enumerate(lines) if line.startswith(RETRIEVED_LABEL))
+    lines.insert(at + 1, f"{FINGERPRINT_LABEL}{content_fingerprint(text)}")
+    return "\n".join(lines)
+
+
+def stated_fingerprint(block):
+    """ブロックに書かれた内容の指紋（無ければ None）。"""
+    match = FINGERPRINT_RE.search(block.replace("\r\n", "\n"))
+    return match.group(1) if match else None
+
+
+def stated_retrieved_at(block):
+    for line in block.replace("\r\n", "\n").split("\n"):
+        if line.startswith(RETRIEVED_LABEL):
+            return line[len(RETRIEVED_LABEL):].split("（")[0]
+    return None
 
 
 def render_obtained(result, store, repo, budget=None, elide=False):
@@ -427,6 +478,8 @@ def execute(args):
     if args.hook and (args.command != "context" or args.format != "text"):
         # JSON を出すと、Claude Code はフックの JSON 出力として解釈し、文脈として渡さない（公式文書の hooks）
         raise UsageError("--hook は context の text 出力だけに使えます（JSON はフックの出力として解釈され、開発AIに渡りません）")
+    if args.on_prompt and not args.hook:
+        raise UsageError("--on-prompt は --hook と一緒に使います（UserPromptSubmit フック用）")
     project = args.project if args.project is not None else os.environ.get("ACM_PROJECT")
     store = args.store if args.store is not None else os.environ.get("ACM_DECISIONS_FILE")
     if args.command == "context":
@@ -462,7 +515,58 @@ def hook_failure(detail):
     return render_context(result, None, None)
 
 
-def main(argv=None, out=None, err=None):
+def read_hook_input(stream):
+    """フックの入力（stdin の JSON）。読めなければ None。"""
+    try:
+        raw = stream.buffer.read() if hasattr(stream, "buffer") else stream.read()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001  読めないときは「確かめられない」として全体を渡す
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def on_prompt_output(result, text, hook_input, now=None):
+    """UserPromptSubmit フックの出力。文脈にある最新のブロックと内容が同じなら確認の1行、違えば理由の1行と全体。
+
+    取得に失敗したときは、毎回、失敗のブロックをそのまま出す（以前の成功したブロックを最新として扱わせない）。
+    """
+    if result["outcome"] == "failed":
+        return text
+    now = now or ctx.now_text()
+    if hook_input is None:
+        found = {"status": delivery.UNVERIFIABLE, "detail": "フックの入力を読み取れません"}
+    else:
+        try:
+            found = delivery.latest_delivered_block(hook_input.get("transcript_path"), hook_input.get("prompt_id"))
+        except Exception as e:  # noqa: BLE001  確かめられないときは全体を渡す
+            found = {"status": delivery.UNVERIFIABLE, "detail": f"内部エラー: {type(e).__name__}"}
+    current = content_fingerprint(text)
+    if found["status"] == delivery.FOUND and found["block"]:
+        block = found["block"]
+        stated = stated_fingerprint(block)
+        if stated == current and content_fingerprint(block) == current:
+            retrieval = delivery.MARKER_BODY.search(block).group(2)
+            return (f"忘れないAI: {safe(now)} に判断の記録を確認しました。文脈にある最新のブロック（内容の指紋 {current}、"
+                    f"取得時点 {safe(stated_retrieved_at(block))}）から内容は変わっていません。そのブロックの内容を、"
+                    f"{safe(now)} 時点の記録として扱えます（取得結果: {safe(retrieval)}）。")
+        if "outcome=failed" in block.split("\n", 1)[0]:
+            reason = "文脈にある最新のブロックは取得の失敗でしたが、今回は取得できたため"
+        elif stated is None or content_fingerprint(block) != stated:
+            reason = "文脈にある最新のブロックの内容を確かめられないため（指紋が無いか、本文と一致しません）"
+        else:
+            reason = f"判断の記録が、文脈にある最新のブロック（取得時点 {safe(stated_retrieved_at(block))}）から変わったため"
+    elif found["status"] == delivery.FOUND:
+        reason = "文脈にある最新のブロックが壊れているため"
+    elif found["status"] == delivery.NO_BLOCK:
+        reason = f"文脈に判断の記録が無いため（{safe(found['detail'])}）"
+    else:
+        reason = f"文脈にある判断の記録を確かめられないため（{safe(found['detail'])}）"
+    return f"忘れないAI: {reason}、最新の判断の記録を渡します。\n{text}"
+
+
+def main(argv=None, out=None, err=None, stdin=None):
     out = out or sys.stdout
     err = err or sys.stderr
     for stream in (out, err):
@@ -477,6 +581,8 @@ def main(argv=None, out=None, err=None):
         args = build_parser().parse_args(argv)
         result, store = execute(args)
         text = render(args.command, result, store, args.repo, args.format)
+        if args.on_prompt:
+            text = on_prompt_output(result, text, read_hook_input(stdin or sys.stdin))
     except UsageError as e:
         if hook:
             write(out, hook_failure(f"引数の誤り: {e}"))
