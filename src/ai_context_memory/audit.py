@@ -1,0 +1,715 @@
+"""記憶の点検（MVP19。Dreaming の第1段階）。AI を呼ばない、読み取り専用の機械的な点検。
+
+    python -m ai_context_memory.audit --data-dir <記憶のディレクトリ> [--decisions <判断の記憶>] [--json]
+
+点検は報告だけを行い、記憶を修正・削除・統合しない。ファイル・ディレクトリを作らず、書き換えない。
+AI（llm）も、対話（chat）も import しない。
+
+点検すること:
+- ログの読み込み（壊れた行・書き込み途中の末尾・形式の不正・判断のイベントの再構成）
+- 会話原文の出典の項目（発言 ID の重複・形の不正・セッション内の順序と欠番・1つのセッションでのプロジェクトの混在）
+- 記憶の根拠（発言 ID の参照先があるか、参照先が利用者の発言か、根拠の文が参照先の本文にそのまま含まれるか、
+  判断のプロジェクトと発言のプロジェクトが同じか）
+- 発言 ID の無い記憶（MVP18 までの記憶）の根拠の候補（本文の一致で探すだけで、確定しない。候補の数で分類する）
+- 完全一致する重複
+- 長く残っている確認待ち・保留
+- 一時的な判断（時期の表現や「一時的に」などの語がある有効な判断）の経過日数（期限が過ぎたかは判断しない）
+
+機械的に確かめられないこと（意味の矛盾・意味の重複・要約が根拠の意味と合っているか・発言の内容が事実か・
+一時的な判断が終わったか）は、検証済みとして扱わず、報告の「未検証」に明記する。
+
+日時: 経過日数は --now（既定は実行時刻）と記録の日時から求める。記録の日時（登録・変更した日時）を、
+現実の出来事の時期として扱わない。
+"""
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from . import decisions as decision_memory
+from . import sources
+from .decisions import DecisionError
+from .memory import MemoryStoreError, load_memories
+from .structured_memory import (
+    PENDING_STATUS_UNRESOLVED,
+    StructuredMemoryError,
+    attribute_base,
+    load_memory_pending,
+    load_memory_state,
+)
+from .working_memory import WorkingMemoryError, load_working_memory
+
+FILES = {
+    "conversation": "conversation.jsonl",
+    "memories": "memories.jsonl",
+    "working_memory": "working_memory.json",
+    "working_memory_history": "working_memory_history.jsonl",
+    "memory_state": "long_term_memory_state.json",
+    "memory_history": "long_term_memory_history.jsonl",
+    "memory_pending": "long_term_memory_pending.json",
+    "memory_confirmations": "long_term_memory_confirmations.jsonl",
+    "memory_reverts": "long_term_memory_reverts.jsonl",
+    "decisions": "decisions.jsonl",
+}
+JSONL_FILES = ("conversation", "memories", "working_memory_history", "memory_history", "memory_confirmations",
+               "memory_reverts")
+
+SEVERITY_ERROR = "error"  # 記録の不整合（参照先が無い・根拠が参照先に無い・ログが壊れているなど）
+SEVERITY_WARNING = "warning"  # 確かめが必要なもの（重複・長い確認待ち・根拠が見つからないなど）
+SEVERITY_INFO = "info"  # 状態の報告（古い形式の記録の数・一時的な判断の経過日数など）
+SEVERITIES = (SEVERITY_ERROR, SEVERITY_WARNING, SEVERITY_INFO)
+
+DEFAULT_STALE_DAYS = 14
+# 一時的な判断を見つけるための語。判断の終了を決めるためではなく、経過日数を報告する対象を選ぶためだけに使う
+TEMPORARY_EXPRESSIONS = (
+    "一時的",
+    "暫定",
+    "当面",
+    "当分",
+    "しばらく",
+    "今回だけ",
+    "今回は",
+    "今だけ",
+    "期間限定",
+    "仮に",
+    "仮の",
+    "それまで",
+    "までは",
+    "ができるまで",
+    "が終わるまで",
+)
+
+# 根拠のつながりの分類
+LINK_VERIFIED = "verified"  # 発言 ID の参照先があり、根拠の文が参照先の本文にそのまま含まれる
+LINK_DANGLING = "dangling"  # 発言 ID の参照先が会話原文に無い
+LINK_MISMATCH = "mismatch"  # 参照先はあるが、根拠の文が含まれない・発言者が利用者ではない・プロジェクトが違う
+LINK_UNCHECKED = "unchecked"  # 発言 ID はあるが、会話原文を読めないため確かめられない
+LINK_KINDS = (LINK_VERIFIED, LINK_DANGLING, LINK_MISMATCH, LINK_UNCHECKED)
+# 発言 ID の無い記憶は sources.MATCH_* で分類する（"legacy_none" など）
+
+UNVERIFIED = (
+    "記憶どうしの意味の矛盾（例：「東京在住」と「大阪在住」がどちらも現在の値になっている）",
+    "意味の重複（言い回しの違う同じ内容）",
+    "記憶の要約（text・value・判断の内容）が、根拠の発言の意味と合っているか（根拠の文がそのまま含まれるかだけを確かめた）",
+    "発言の内容が現実に正しいか（会話原文は、そう述べた記録で、出来事の証拠ではない）",
+    "一時的な判断・予定が、現実に終わった・実行されたか（経過日数を示すだけ）",
+    "発言 ID の無い記憶の根拠（本文の一致で候補を示すだけで、確定しない）",
+)
+
+
+@dataclass
+class Finding:
+    check: str
+    severity: str
+    target: str
+    detail: str
+
+    def as_dict(self):
+        return {"check": self.check, "severity": self.severity, "target": self.target, "detail": self.detail}
+
+
+@dataclass
+class JsonlFile:
+    path: str
+    exists: bool = True
+    error: str = None
+    rows: list = field(default_factory=list)  # (行番号, オブジェクト)
+    broken_lines: list = field(default_factory=list)  # (行番号, 理由)
+    incomplete_tail: bool = False
+
+
+def read_jsonl(path):
+    """JSONL を読む。壊れた行は記録して読み飛ばす（点検のため。通常の読み込みは壊れた行で止まる）。"""
+    result = JsonlFile(path=str(path))
+    try:
+        raw = open(path, "rb").read()
+    except FileNotFoundError:
+        result.exists = False
+        return result
+    except OSError as e:
+        result.error = f"読み込めませんでした ({e})"
+        return result
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        result.error = f"UTF-8 として読めません ({e})"
+        return result
+    result.incomplete_tail = bool(text) and not text.endswith("\n")
+    for number, line in enumerate(text.split("\n"), start=1):
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError as e:
+            result.broken_lines.append((number, e.msg))
+            continue
+        if not isinstance(data, dict):
+            result.broken_lines.append((number, "JSON オブジェクトではありません"))
+            continue
+        result.rows.append((number, data))
+    return result
+
+
+def _days(now, value):
+    moment = sources.parse_time(value)
+    if moment is None:
+        return None
+    return (now - moment).total_seconds() / 86400
+
+
+def _short(text, limit=60):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+class Auditor:
+    def __init__(self, paths, now=None, stale_days=DEFAULT_STALE_DAYS, project=None):
+        self.paths = paths
+        self.now = now or datetime.now().astimezone()
+        self.stale_days = stale_days
+        self.project = project  # 判断の点検を1つのプロジェクトに限る（None ならすべて）
+        self.findings = []
+        self.files = {}
+        self.links = {}  # 記憶の層 → 分類 → 件数
+        self.counts = {}
+        self.conversation = None
+        self.normalized_contents = None
+        self.ids = {}  # 発言 ID → 会話原文の行（点検の間は1回だけ作る）
+
+    def add(self, check, severity, target, detail):
+        self.findings.append(Finding(check, severity, target, detail))
+
+    # --- ファイル ---
+
+    def _file_status(self, name, status, records=0, detail=None):
+        self.files[name] = {"path": str(self.paths.get(name)), "status": status, "records": records, "detail": detail}
+
+    def _read_jsonl(self, name):
+        path = self.paths.get(name)
+        if path is None:
+            self._file_status(name, "not_given")
+            return None
+        data = read_jsonl(path)
+        if not data.exists:
+            self._file_status(name, "missing")
+            return data
+        if data.error:
+            self._file_status(name, "unreadable", detail=data.error)
+            self.add("log_integrity", SEVERITY_ERROR, name, data.error)
+            return data
+        for number, reason in data.broken_lines:
+            self.add("log_integrity", SEVERITY_ERROR, f"{name}:{number}", f"読めない行です（{reason}）")
+        if data.incomplete_tail:
+            self.add("log_integrity", SEVERITY_WARNING, name, "最後の行に改行がありません（書き込み途中で止まった可能性）")
+        status = "broken" if data.broken_lines else "ok"
+        self._file_status(name, status, len(data.rows))
+        return data
+
+    def _load(self, name, loader):
+        """既存の読み込み処理（形式の検証を含む）で読む。失敗したら None。"""
+        path = self.paths.get(name)
+        if path is None:
+            self._file_status(name, "not_given")
+            return None
+        if not Path(path).exists():
+            self._file_status(name, "missing")
+            return None
+        try:
+            value = loader(Path(path))
+        except (StructuredMemoryError, WorkingMemoryError, MemoryStoreError) as e:
+            self._file_status(name, "invalid", detail=str(e))
+            self.add("log_integrity", SEVERITY_ERROR, name, str(e))
+            return None
+        records = len(value) if isinstance(value, list) else sum(len(v) for v in value.values())
+        self._file_status(name, "ok", records)
+        return value
+
+    # --- 会話原文 ---
+
+    def check_conversation(self):
+        path = self.paths.get("conversation")
+        if path is None:
+            self._file_status("conversation", "not_given")
+            return
+        log = sources.read_conversation(path)
+        self.conversation = log
+        if not log.exists:
+            self._file_status("conversation", "missing")
+            self.add("source", SEVERITY_WARNING, "conversation", "会話原文がありません。記憶の根拠を確かめられません")
+            return
+        if log.error:
+            self._file_status("conversation", "unreadable", detail=log.error)
+            self.add("log_integrity", SEVERITY_ERROR, "conversation", log.error)
+            return
+        broken = [p for p in log.problems if p["kind"] in ("broken_json", "invalid_record")]
+        self._file_status("conversation", "broken" if broken else "ok", len(log.records))
+        for problem in log.problems:
+            severity = SEVERITY_ERROR if problem["kind"] in ("broken_json", "invalid_record") else SEVERITY_WARNING
+            self.add("conversation_format", severity, f"conversation:{problem['line']}", problem["detail"])
+        if log.incomplete_tail:
+            self.add("log_integrity", SEVERITY_WARNING, "conversation", "最後の行に改行がありません（書き込み途中で止まった可能性）")
+        legacy = [r for r in log.records if r.record_format == 1]
+        current = [r for r in log.records if r.record_format == sources.RECORD_FORMAT]
+        sessions = {}
+        for record in current:
+            if record.session_id:
+                sessions.setdefault(record.session_id, []).append(record)
+        self.counts["conversation"] = {
+            "lines": len(log.records),
+            "legacy_lines": len(legacy),
+            "current_lines": len(current),
+            "sessions": len(sessions),
+            "projects": sorted({str(r.project) for r in current if r.project_known}),
+        }
+        if legacy:
+            self.add(
+                "conversation_format",
+                SEVERITY_INFO,
+                "conversation",
+                f"出典の項目の無い古い形式の行が {len(legacy)} 行あります（発言 ID・日時・セッション・プロジェクトは不明のまま扱います）",
+            )
+        for uid, records in log.by_id().items():
+            if len(records) > 1:
+                lines = ", ".join(str(r.line) for r in records)
+                self.add("conversation_ids", SEVERITY_ERROR, uid, f"同じ発言 ID の行が複数あります（{lines} 行目）")
+        for session_id, records in sessions.items():
+            seqs = [r.seq for r in records if r.seq is not None]
+            if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
+                self.add("conversation_order", SEVERITY_WARNING, session_id, "セッション内の通し番号（seq）が増える順になっていません")
+            elif seqs and seqs[-1] - seqs[0] + 1 != len(seqs):
+                missing = seqs[-1] - seqs[0] + 1 - len(seqs)
+                self.add(
+                    "conversation_order",
+                    SEVERITY_INFO,
+                    session_id,
+                    f"セッション内の通し番号に {missing} 件の欠番があります（会話原文へ書けなかった行か、失われた行）",
+                )
+            turns = [r.turn for r in records if r.turn is not None]
+            if turns != sorted(turns):
+                self.add("conversation_order", SEVERITY_WARNING, session_id, "セッション内のターン番号が増える順になっていません")
+            projects = {r.project for r in records if r.project_known}
+            if len(projects) > 1:
+                names = " / ".join(str(p) for p in sorted(projects, key=str))
+                self.add("project_mixing", SEVERITY_ERROR, session_id, f"1つのセッションに複数のプロジェクトがあります（{names}）")
+            for record in records:
+                uttered, recorded = sources.parse_time(record.uttered_at), sources.parse_time(record.recorded_at)
+                if uttered and recorded and recorded < uttered:
+                    self.add(
+                        "conversation_times",
+                        SEVERITY_WARNING,
+                        record.id or f"conversation:{record.line}",
+                        "記録日時が発言日時より前です",
+                    )
+        self.normalized_contents = [(r, sources.normalize_text(r.content)) for r in log.records]
+        self.ids = log.by_id()
+
+    def _candidates(self, quote, speaker=sources.SPEAKER_USER):
+        """発言 ID の無い記憶の根拠の候補を、本文の一致で探す（sources.find_candidates と同じ規則。正規化を1回にする）。"""
+        needle = sources.normalize_text(quote or "")
+        if not needle or not self.normalized_contents:
+            return sources.MATCH_NONE, []
+        found = [r for r, text in self.normalized_contents if r.effective_speaker == speaker and needle in text]
+        if not found:
+            return sources.MATCH_NONE, []
+        if len(found) == 1:
+            return sources.MATCH_UNIQUE, found
+        if len({sources.normalize_text(r.content) for r in found}) == 1:
+            return sources.MATCH_SAME_TEXT, found
+        return sources.MATCH_MULTIPLE, found
+
+    def _count_link(self, layer, kind):
+        self.links.setdefault(layer, {})
+        self.links[layer][kind] = self.links[layer].get(kind, 0) + 1
+
+    def check_link(self, layer, target, utterance_id, quotes, project=None, full_text=None):
+        """記憶1件の根拠を確かめ、分類を返す。quotes は根拠の文（発言にそのまま含まれるはずの部分）。
+
+        project を渡すと、参照先の発言のプロジェクトと比べる（判断の記憶）。full_text を渡すと、参照先の本文と一致するか比べる。
+        """
+        quotes = [q for q in quotes if isinstance(q, str) and q.strip()]
+        log = self.conversation
+        if utterance_id:
+            if log is None or not log.readable:
+                self._count_link(layer, LINK_UNCHECKED)
+                return LINK_UNCHECKED
+            records = self.ids.get(utterance_id)
+            if not records:
+                self._count_link(layer, LINK_DANGLING)
+                self.add("source", SEVERITY_ERROR, target, f"根拠の発言 {utterance_id} が会話原文にありません")
+                return LINK_DANGLING
+            record = records[0]
+            problems = []
+            if record.effective_speaker != sources.SPEAKER_USER:
+                problems.append(f"根拠の発言 {utterance_id} が利用者の発言ではありません（{record.speaker}）")
+            content = sources.normalize_text(record.content)
+            for quote in quotes:
+                if sources.normalize_text(quote) not in content:
+                    problems.append(f"根拠の文「{_short(quote)}」が、発言 {utterance_id} の本文にありません")
+            if full_text is not None and sources.normalize_text(full_text) != content:
+                problems.append(f"記録された発言の全文が、発言 {utterance_id} の本文と一致しません")
+            if project is not None and record.project_known and record.project != project:
+                problems.append(
+                    f"判断のプロジェクト「{project}」と、発言 {utterance_id} のプロジェクト「{record.project}」が違います"
+                )
+            if problems:
+                self._count_link(layer, LINK_MISMATCH)
+                for problem in problems:
+                    check = "project_mixing" if "プロジェクト" in problem else "source"
+                    self.add(check, SEVERITY_ERROR, target, problem)
+                return LINK_MISMATCH
+            self._count_link(layer, LINK_VERIFIED)
+            return LINK_VERIFIED
+        # 発言 ID の無い記憶（MVP18 まで）：本文の一致で候補を探すだけで、確定しない
+        if log is None or not log.readable:
+            self._count_link(layer, "legacy_unchecked")
+            return "legacy_unchecked"
+        quote = full_text or (quotes[0] if quotes else None)
+        kind, found = self._candidates(quote)
+        self._count_link(layer, f"legacy_{kind}")
+        if kind == sources.MATCH_NONE:
+            self.add("source", SEVERITY_WARNING, target, f"発言 ID が無く、根拠の文「{_short(quote)}」を含む発言も会話原文に見つかりません")
+        elif kind in (sources.MATCH_SAME_TEXT, sources.MATCH_MULTIPLE):
+            sessions = {r.session_id for r in found}
+            note = "（複数のセッションにあります）" if len(sessions - {None}) > 1 else ""
+            self.add(
+                "source",
+                SEVERITY_INFO,
+                target,
+                f"発言 ID が無く、根拠の文を含む発言が {len(found)} 行あり、どれが根拠かを特定できません{note}",
+            )
+        return f"legacy_{kind}"
+
+    # --- 各層の記憶 ---
+
+    def check_memories(self):
+        data = self._read_jsonl("memories")
+        if data is None or not data.exists or data.error:
+            return
+        if self.files["memories"]["status"] == "ok":
+            try:
+                load_memories(Path(self.paths["memories"]))
+            except MemoryStoreError as e:
+                self.files["memories"]["status"] = "invalid"
+                self.add("log_integrity", SEVERITY_ERROR, "memories", str(e))
+        seen = {}
+        for number, row in data.rows:
+            target = f"memories:{number}"
+            text, evidence = row.get("text"), row.get("evidence")
+            if not isinstance(text, str) or not isinstance(evidence, str):
+                continue
+            self.check_link("memories", target, row.get("utterance_id"), [evidence])
+            seen.setdefault(sources.normalize_text(text), []).append(number)
+        for text, numbers in seen.items():
+            if len(numbers) > 1:
+                self.add(
+                    "duplicate",
+                    SEVERITY_WARNING,
+                    f"memories:{numbers[0]}",
+                    f"同じ内容の記憶が {len(numbers)} 行あります（{', '.join(map(str, numbers))} 行目）",
+                )
+
+    def check_working_memory(self):
+        history = self._read_jsonl("working_memory_history")
+        current = self._load("working_memory", load_working_memory)
+        events = history.rows if history is not None and history.exists and not history.error else []
+        for number, event in events:
+            if event.get("operation") in ("add", "replace", "remove"):
+                self.check_link("working_memory_history", f"working_memory_history:{number}", event.get("utterance_id"),
+                                [event.get("evidence")])
+        if current is None:
+            return
+        # 現在の項目の根拠は、その項目を追加・置き換えた最後の変更履歴のイベントから求める（現在値のファイルには持たせない）
+        latest = {}
+        for number, event in events:
+            if event.get("operation") in ("add", "replace"):
+                latest[(event.get("field"), event.get("text"), event.get("evidence"))] = (number, event)
+        for field_name, items in current.items():
+            seen = {}
+            for item in items:
+                seen.setdefault(sources.normalize_text(item["text"]), 0)
+                seen[sources.normalize_text(item["text"])] += 1
+                origin = latest.get((field_name, item["text"], item["evidence"]))
+                target = f"working_memory.{field_name}「{_short(item['text'], 30)}」"
+                if origin is None:
+                    self._count_link("working_memory", "no_history_event")
+                    self.add("source", SEVERITY_INFO, target, "この項目を追加した変更履歴のイベントがありません（根拠の発言をたどれません）")
+                    continue
+                self.check_link("working_memory", target, origin[1].get("utterance_id"), [item["evidence"]])
+            for text, count in seen.items():
+                if count > 1:
+                    self.add("duplicate", SEVERITY_WARNING, f"working_memory.{field_name}", f"同じ内容の項目が {count} 件あります（{_short(text, 30)}）")
+
+    def check_structured(self):
+        history = self._read_jsonl("memory_history")
+        state = self._load("memory_state", load_memory_state)
+        pending = self._load("memory_pending", load_memory_pending)
+        self._read_jsonl("memory_confirmations")
+        self._read_jsonl("memory_reverts")
+        events = history.rows if history is not None and history.exists and not history.error else []
+        pending_by_id = {p["id"]: p for p in pending or []}
+        for number, event in events:
+            if event.get("operation") not in ("add", "replace"):
+                continue
+            target = f"memory_history:{number}"
+            uid = event.get("utterance_id")
+            if not uid and event.get("pending_id") in pending_by_id:
+                # 確認で確定した変更は、保留の根拠の発言をたどる（確認の回答そのものは確認ログと会話原文の confirmation_id）
+                uid = pending_by_id[event["pending_id"]].get("utterance_id")
+            self.check_link("memory_history", target, uid, [event.get("evidence")])
+        # 現在値の根拠は、その値を書いた最後の変更履歴のイベントから求める。取り消した確認のイベントは、
+        # 現在値の根拠にならないので除く（取り消しで戻した値の根拠は、その値を前に書いたイベント）
+        reverted = {e.get("reverted_confirmation_id") for _, e in events if e.get("operation") == "revert"} - {None}
+        latest = {}
+        for number, event in events:
+            if event.get("operation") in ("add", "replace") and event.get("confirmation_id") not in reverted:
+                latest[(event.get("subject"), event.get("key"), event.get("value"))] = (number, event)
+        for item in state or []:
+            target = f"memory_state.{item['subject']}.{item['key']}"
+            origin = latest.get((item["subject"], item["key"], item["value"]))
+            if origin is None:
+                self._count_link("memory_state", "no_history_event")
+                self.add("source", SEVERITY_INFO, target, "現在値を書いた変更履歴のイベントがありません（根拠の発言をたどれません）")
+            else:
+                uid = origin[1].get("utterance_id")
+                if not uid and origin[1].get("pending_id") in pending_by_id:
+                    uid = pending_by_id[origin[1]["pending_id"]].get("utterance_id")
+                self.check_link("memory_state", target, uid, [item["evidence"]])
+            if sources.normalize_text(item["value"]) not in sources.normalize_text(item["evidence"]):
+                self.add(
+                    "content_evidence",
+                    SEVERITY_INFO,
+                    target,
+                    f"値「{_short(item['value'], 30)}」が根拠の文にそのまま現れません（言い換えかもしれません。意味の対応は未検証）",
+                )
+        groups = {}
+        for item in state or []:
+            groups.setdefault((item["subject"], attribute_base(item["key"]), sources.normalize_text(item["value"])), []).append(item["key"])
+        for (subject, base, value), keys in groups.items():
+            if len(keys) > 1:
+                self.add("duplicate", SEVERITY_WARNING, f"memory_state.{subject}.{base}", f"同じ値の現在値が複数の key にあります（{' / '.join(keys)}）")
+        identities = {}
+        for item in pending or []:
+            target = f"memory_pending.{item['id']}"
+            self.check_link("memory_pending", target, item.get("utterance_id"), [item.get("evidence")])
+            if item["status"] != PENDING_STATUS_UNRESOLVED:
+                continue
+            identity = tuple(sources.normalize_text(item.get(k) or "") for k in ("subject", "target_key", "proposed_key", "proposed_value", "evidence"))
+            identities.setdefault(identity, []).append(item["id"])
+            age = _days(self.now, item.get("created_at"))
+            if age is not None and age >= self.stale_days:
+                self.add("stale_pending", SEVERITY_WARNING, target, f"未解決の保留が {age:.0f} 日残っています（{item.get('created_at')} から）")
+        for ids in identities.values():
+            if len(ids) > 1:
+                self.add("duplicate", SEVERITY_WARNING, "memory_pending", f"同じ内容の未解決の保留があります（{' / '.join(ids)}）")
+
+    def check_decisions(self):
+        path = self.paths.get("decisions")
+        if path is None:
+            self._file_status("decisions", "not_given")
+            return
+        if not Path(path).exists():
+            self._file_status("decisions", "missing")
+            return
+        try:
+            log = decision_memory.read_log(path)
+        except DecisionError as e:
+            self._file_status("decisions", "unreadable", detail=str(e))
+            self.add("log_integrity", SEVERITY_ERROR, "decisions", f"{e}（判断が無いのではなく、読めない状態です）")
+            return
+        if log["incomplete_tail"] is not None:
+            self.add("log_integrity", SEVERITY_WARNING, "decisions", "末尾に書き込みが完了していない記録があります（適用せずに点検しました）")
+        try:
+            state = decision_memory.replay(log["events"])
+        except DecisionError as e:
+            self._file_status("decisions", "invalid", detail=str(e))
+            self.add("log_integrity", SEVERITY_ERROR, "decisions", f"イベントを再構成できません: {e}")
+            return
+        self._file_status("decisions", "ok", log["transactions"])
+        decisions = [d for d in state["decisions"].values() if self.project is None or d["project"] == self.project]
+        statements = {}
+        for decision in decisions:
+            target = f"decisions.{decision['id']}"
+            if decision["status"] != decision_memory.STATUS_REVERTED:
+                self.check_link(
+                    "decisions",
+                    target,
+                    decision.get("utterance_id"),
+                    # 理由・対象は直前の発言から取ることがあるので、現在の発言にあるはずの根拠（evidence）と、
+                    # 現在の発言から取った対象だけを照合する
+                    [decision.get("evidence")]
+                    + [s.get("target") for s in decision.get("target_sources") or [] if s.get("source") == "utterance"],
+                    project=decision.get("project"),
+                    full_text=decision.get("utterance"),
+                )
+            if decision["status"] in (decision_memory.STATUS_ACTIVE, decision_memory.STATUS_PENDING):
+                key = (decision["project"], sources.normalize_text(decision["statement"]))
+                statements.setdefault(key, []).append(decision["id"])
+            if decision["status"] == decision_memory.STATUS_ACTIVE:
+                words = [w for w in TEMPORARY_EXPRESSIONS if w in decision["statement"] or w in (decision.get("utterance") or "")]
+                if decision.get("effective_text") or words:
+                    age = _days(self.now, decision.get("recorded_at"))
+                    basis = f"時期の表現「{decision['effective_text']}」" if decision.get("effective_text") else f"「{words[0]}」"
+                    self.add(
+                        "temporary_decision",
+                        SEVERITY_INFO,
+                        target,
+                        f"{basis}がある有効な判断です。登録から {age:.0f} 日" if age is not None else f"{basis}がある有効な判断です（登録日時が不明）",
+                    )
+        for (project, _), ids in statements.items():
+            if len(ids) > 1:
+                self.add("duplicate", SEVERITY_WARNING, f"decisions[{project}]", f"同じ内容の有効・確認待ちの判断があります（{' / '.join(ids)}）")
+        for proposal in state["proposals"].values():
+            if proposal["status"] != decision_memory.PROPOSAL_OPEN:
+                continue
+            if self.project is not None and proposal.get("project") != self.project:
+                continue
+            age = _days(self.now, proposal.get("timestamp"))
+            if age is not None and age >= self.stale_days:
+                self.add(
+                    "stale_pending",
+                    SEVERITY_WARNING,
+                    f"decisions.{proposal['proposal_id']}",
+                    f"確認待ちの変更が {age:.0f} 日残っています（{proposal.get('timestamp')} から。n は却下ではないため残り続けます）",
+                )
+        counts = {}
+        for decision in decisions:
+            counts.setdefault(str(decision["project"]), {}).setdefault(decision["status"], 0)
+            counts[str(decision["project"])][decision["status"]] += 1
+        self.counts["decisions"] = counts
+
+    def run(self):
+        started = time.perf_counter()
+        self.check_conversation()
+        self.check_memories()
+        self.check_structured()
+        self.check_working_memory()
+        self.check_decisions()
+        elapsed = time.perf_counter() - started
+        summary = {s: sum(1 for f in self.findings if f.severity == s) for s in SEVERITIES}
+        return {
+            "audit_format": 1,
+            "now": self.now.isoformat(timespec="seconds"),
+            "stale_days": self.stale_days,
+            "project": self.project,
+            "files": self.files,
+            "counts": self.counts,
+            "links": self.links,
+            "summary": summary,
+            "findings": [f.as_dict() for f in self.findings],
+            "unverified": list(UNVERIFIED),
+            "elapsed_ms": round(elapsed * 1000),
+        }
+
+
+def audit(paths, now=None, stale_days=DEFAULT_STALE_DAYS, project=None):
+    """paths（FILES の名前 → パス）の記憶を点検し、報告（辞書）を返す。何も書き換えない。"""
+    return Auditor(paths, now=now, stale_days=stale_days, project=project).run()
+
+
+def paths_in(data_dir, decisions=None):
+    data_dir = Path(data_dir)
+    paths = {name: data_dir / filename for name, filename in FILES.items()}
+    if decisions is not None:
+        paths["decisions"] = Path(decisions)
+    return paths
+
+
+STATUS_LABELS = {
+    "ok": "読めた",
+    "missing": "無い",
+    "not_given": "指定なし",
+    "unreadable": "読めない",
+    "broken": "読めない行あり",
+    "invalid": "形式が不正",
+}
+LINK_LABELS = {
+    LINK_VERIFIED: "発言 ID で確認",
+    LINK_DANGLING: "参照先なし",
+    LINK_MISMATCH: "参照先と不一致",
+    LINK_UNCHECKED: "会話原文が読めず未確認",
+    "legacy_unique": "ID なし・候補1行（未確定）",
+    "legacy_same_text": "ID なし・同じ本文が複数（特定できない）",
+    "legacy_multiple": "ID なし・候補が複数（特定できない）",
+    "legacy_none": "ID なし・候補なし",
+    "legacy_unchecked": "ID なし・会話原文が読めず未確認",
+    "no_history_event": "変更履歴にイベントなし",
+}
+
+
+def format_report(report, max_findings=50):
+    lines = ["# 忘れないAI：記憶の点検（読み取り専用。記憶は変更していません）", f"点検の時刻: {report['now']}"]
+    if report["project"] is not None:
+        lines.append(f"判断の点検の対象: プロジェクト {report['project']}")
+    summary = report["summary"]
+    lines.append(f"結果: 不整合 {summary['error']} 件 / 要確認 {summary['warning']} 件 / 報告 {summary['info']} 件")
+    lines.append("")
+    lines.append("## ファイル")
+    for name, info in report["files"].items():
+        detail = f"（{info['detail']}）" if info.get("detail") else ""
+        lines.append(f"- {name}: {STATUS_LABELS.get(info['status'], info['status'])} {info['records']} 件{detail}")
+    if "conversation" in report["counts"]:
+        c = report["counts"]["conversation"]
+        lines.append(
+            f"- 会話原文: {c['lines']} 行（出典の項目あり {c['current_lines']} 行・古い形式 {c['legacy_lines']} 行、セッション {c['sessions']}）"
+        )
+    lines.append("")
+    lines.append("## 記憶の根拠")
+    if not report["links"]:
+        lines.append("- 点検した記憶はありません")
+    for layer, kinds in report["links"].items():
+        text = "、".join(f"{LINK_LABELS.get(k, k)} {n}" for k, n in sorted(kinds.items()))
+        lines.append(f"- {layer}: {text}")
+    lines.append("")
+    lines.append("## 見つかったこと")
+    findings = sorted(report["findings"], key=lambda f: SEVERITIES.index(f["severity"]))
+    if not findings:
+        lines.append("- なし")
+    for finding in findings[:max_findings]:
+        label = {"error": "不整合", "warning": "要確認", "info": "報告"}[finding["severity"]]
+        lines.append(f"- [{label}] {finding['check']} {finding['target']}: {finding['detail']}")
+    if len(findings) > max_findings:
+        lines.append(f"- ほかに {len(findings) - max_findings} 件（--json ですべて出せます）")
+    lines.append("")
+    lines.append("## 未検証（機械的に確かめられないため、検証済みとして扱いません）")
+    for item in report["unverified"]:
+        lines.append(f"- {item}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None, out=None):
+    out = out or sys.stdout
+    parser = argparse.ArgumentParser(
+        prog="python -m ai_context_memory.audit",
+        description="記憶を AI を使わずに点検する（読み取り専用。報告だけで、記憶を変更しない）",
+    )
+    parser.add_argument("--data-dir", required=True, help="記憶のファイルがあるディレクトリ（既定値は無い）")
+    parser.add_argument("--decisions", help="判断の記憶のファイル（既定は --data-dir の decisions.jsonl）")
+    parser.add_argument("--project", help="判断の点検を1つのプロジェクトに限る")
+    parser.add_argument("--now", help="経過日数の基準の日時（ISO 8601、タイムゾーンつき。既定は現在）")
+    parser.add_argument("--stale-days", type=int, default=DEFAULT_STALE_DAYS, help="長く残っているとみなす日数")
+    parser.add_argument("--json", action="store_true", help="JSON で出力する")
+    parser.add_argument("--max-findings", type=int, default=50)
+    args = parser.parse_args(argv)
+    now = None
+    if args.now:
+        now = sources.parse_time(args.now)
+        if now is None:
+            parser.error("--now はタイムゾーンつきの ISO 8601 の日時で指定してください")
+    if not Path(args.data_dir).is_dir():
+        parser.error(f"--data-dir がディレクトリではありません: {args.data_dir}")
+    report = audit(paths_in(args.data_dir, args.decisions), now=now, stale_days=args.stale_days, project=args.project)
+    if args.json:
+        out.write(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
+    else:
+        out.write(format_report(report, args.max_findings))
+    return 1 if report["summary"]["error"] else 0
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    sys.exit(main())

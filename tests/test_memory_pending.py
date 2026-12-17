@@ -602,7 +602,7 @@ def test_downgraded_replace_keeps_the_new_statement(paths, clock):
 
     outputs = run_cli(ChatSession(llm, *paths), [NOW_NAGOYA_TEXT, "exit"])
 
-    assert load_memory_pending(paths[6]) == [NAGOYA_PENDING]
+    assert without_source(load_memory_pending(paths[6])) == [NAGOYA_PENDING]
     assert load_memory_state(paths[4]) == STATE
     assert [o for o in outputs if o.startswith("[長期")] == [
         "[長期保留] user.home_location: 名古屋（現在の値「川崎」は変更していません）",
@@ -659,7 +659,7 @@ def test_pending_is_saved_and_displayed(paths, clock):
     outputs = run_cli(ChatSession(llm, *paths), [NAGOYA_TEXT, "exit"])
 
     saved = json.loads(paths[6].read_text(encoding="utf-8"))
-    assert saved == {
+    assert {"items": without_source(saved["items"])} == {
         "items": [
             {
                 **NAGOYA_PENDING,
@@ -681,7 +681,7 @@ def test_pending_is_read_after_restart(paths, clock):
 
     restarted = ChatSession(FakeLLM([]), *paths)
 
-    assert restarted.memory_pending == [NAGOYA_PENDING]
+    assert without_source(restarted.memory_pending) == [NAGOYA_PENDING]
     assert restarted.memory_state == STATE
     assert restarted.messages == []
 
@@ -754,7 +754,7 @@ def test_current_and_history_keep_the_mvp8_format(paths, clock):
             "updated_at": T2,
         },
     ]
-    assert load_memory_history(paths[5]) == [
+    assert without_source(load_memory_history(paths[5])) == [
         {
             "timestamp": T1,
             "operation": "replace",
@@ -1208,3 +1208,9 @@ def test_main_exits_with_error_on_broken_pending_file(main_env, capsys):
     out = capsys.readouterr().out
     assert "[エラー] 長期保留ファイル" in out
     assert "チャットを開始します" not in out
+
+
+def without_source(records):
+    """MVP19: 根拠にした発言の ID（utterance_id）が付いていることを確かめ、従来の項目だけを返す。"""
+    assert all(isinstance(r.get("utterance_id"), str) and r["utterance_id"] for r in records)
+    return [{k: v for k, v in r.items() if k != "utterance_id"} for r in records]

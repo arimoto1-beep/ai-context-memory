@@ -677,7 +677,7 @@ def test_pear_then_apple_then_coffee(paths, clock):
         "[長期状態] user.favorite_drink: コーヒー",
     ]
     assert load_memory_state(paths[4]) == [PEAR, COFFEE]
-    assert load_memory_history(paths[5]) == [ADD_PEAR, ADD_COFFEE]
+    assert without_source(load_memory_history(paths[5])) == [ADD_PEAR, ADD_COFFEE]
     assert [(p["id"], p["proposed_value"], p["created_at"]) for p in load_memory_pending(paths[6])] == [
         ("p001", "りんご", T2)
     ]
@@ -1421,3 +1421,9 @@ def test_main_exits_with_error_on_broken_state_file(main_env, capsys):
     out = capsys.readouterr().out
     assert "[エラー] 長期状態ファイル" in out
     assert "チャットを開始します" not in out
+
+
+def without_source(records):
+    """MVP19: 根拠にした発言の ID（utterance_id）が付いていることを確かめ、従来の項目だけを返す。"""
+    assert all(isinstance(r.get("utterance_id"), str) and r["utterance_id"] for r in records)
+    return [{k: v for k, v in r.items() if k != "utterance_id"} for r in records]

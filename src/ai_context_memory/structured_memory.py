@@ -93,6 +93,8 @@ PENDING_KEYS = (
     "reopened_by",
 )
 PENDING_REQUIRED_KEYS = ("id", "subject", "evidence", "created_at")
+# MVP19: 保留の根拠にした発言の、会話原文の発言 ID（sources.py）。ある保留だけが持つ（MVP18 までの保留には無い）
+PENDING_OPTIONAL_KEYS = ("utterance_id",)
 
 # MVP15: 関係判断AI（抽出AI）へ渡す長期状態の範囲。属性数（番号付きの key は番号の無い key にまとめた数）で決める。
 # EXTRACTION_FULL_MAX_ATTRIBUTES 以下: 従来どおり現在値をすべて渡す（VIEW_FULL）。
@@ -791,7 +793,7 @@ def load_memory_pending(path):
     if not isinstance(items, list) or not all(
         isinstance(item, dict)
         and all(isinstance(item.get(k), str) for k in PENDING_REQUIRED_KEYS)
-        and all(item.get(k) is None or isinstance(item.get(k), str) for k in PENDING_KEYS)
+        and all(item.get(k) is None or isinstance(item.get(k), str) for k in PENDING_KEYS + PENDING_OPTIONAL_KEYS)
         and (item.get("status") or PENDING_STATUS_UNRESOLVED) in PENDING_STATUSES
         for item in items
     ):
@@ -803,7 +805,11 @@ def load_memory_pending(path):
     if len(set(ids)) != len(ids):
         raise StructuredMemoryError(f"長期保留ファイルに同じ id が複数あります: {path}")
     return [
-        {**{k: item.get(k) for k in PENDING_KEYS}, "status": item.get("status") or PENDING_STATUS_UNRESOLVED}
+        {
+            **{k: item.get(k) for k in PENDING_KEYS},
+            "status": item.get("status") or PENDING_STATUS_UNRESOLVED,
+            **{k: item[k] for k in PENDING_OPTIONAL_KEYS if item.get(k)},
+        }
         for item in items
     ]
 
@@ -851,6 +857,7 @@ def add_pending(items, held, timestamp):
             "created_at": timestamp,
         }
         item = {k: fields.get(k) for k in PENDING_KEYS}
+        item.update({k: fields[k] for k in PENDING_OPTIONAL_KEYS if fields.get(k)})
         number += 1
         updated.append(item)
         added.append(item)

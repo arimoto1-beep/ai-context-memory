@@ -42,6 +42,7 @@ from . import decisions as decision_memory
 from .decisions import DecisionError
 from .history import HistoryError, append_history, load_history
 from .llm import LLMError, format_attribute_list
+from . import sources
 from .memory import (
     ORIGIN_USER,
     MemoryStoreError,
@@ -274,6 +275,12 @@ class ChatSession:
         self.write_blocked = None
         self.turn = 0  # 入力のターンの番号（AI呼び出しの記録に付ける）
         self.turn_started_at = None  # 現在の入力を受け付けた日時（判断の記憶の発言日時）
+        # MVP19: 会話原文の出典の項目（sources.py）。セッション ID は起動ごとに作り、行には通し番号を付ける
+        self.session_id = sources.new_session_id()
+        self.conversation_seq = 0  # 会話原文へ書こうとした行の通し番号（書けなかった行の番号は欠番になる）
+        self.input_received_at = None  # 現在の入力を受け付けた日時（会話原文の発言日時）
+        # このターンで会話原文へ保存できた利用者の発言の ID。記憶の根拠として記録する（保存できていなければ None）
+        self.current_utterance_id = None
         self.decision_path = decision_path
         self.project = project
         self.decision_problem = None  # 判断の記憶を読み込めなかった理由（読み込めたら None）
@@ -307,6 +314,8 @@ class ChatSession:
         self.turn += 1
         # 判断の記憶を使うセッションだけ記録する（使わないセッションの時刻の取り方は変えない）
         self.turn_started_at = timestamp_now() if self.decision_path else None
+        self.input_received_at = sources.now_iso()
+        self.current_utterance_id = None
         if hasattr(self.llm, "turn"):
             self.llm.turn = self.turn
 
@@ -356,16 +365,45 @@ class ChatSession:
         )
 
     def _append_conversation(self, entry):
-        """確認・取り消しの発言1行を会話原文へ追記する。失敗したら HistoryError を、成功したら None を返す。"""
+        """確認・取り消しの発言1行を会話原文へ追記する。失敗したら HistoryError を、成功したら None を返す。
+
+        利用者の入力は speaker が user、CLI が表示した質問・問い合わせは system として記録する（MVP19）。
+        """
         if not self.history_path:
             return None
+        is_user = entry.get("role") == "user"
+        speaker = sources.SPEAKER_USER if is_user else sources.SPEAKER_SYSTEM
+        uttered_at = (self.input_received_at or sources.now_iso()) if is_user else sources.now_iso()
+        line = self._stamp(entry, speaker, uttered_at)
         try:
-            append_history(self.history_path, [entry])
+            append_history(self.history_path, [line])
         except HistoryError as e:
             if e.partial:
                 self.write_blocked = str(e)
             return e
+        if is_user:
+            self.current_utterance_id = line["id"]
         return None
+
+    def _stamp(self, entry, speaker, uttered_at):
+        """会話原文へ書く1行に出典の項目（発言 ID・セッション・ターン・発言者・日時・プロジェクト・取り込み元）を付ける。"""
+        self.conversation_seq += 1
+        return sources.stamp(
+            entry,
+            session_id=self.session_id,
+            seq=self.conversation_seq,
+            turn=self.turn,
+            speaker=speaker,
+            uttered_at=uttered_at,
+            recorded_at=sources.now_iso(),
+            project=self.project,
+        )
+
+    def _with_utterance(self, record):
+        """記憶の1件に、根拠にした発言の ID を付ける。会話原文に保存できた発言が無ければ付けない。"""
+        if not self.current_utterance_id:
+            return record
+        return {**record, "utterance_id": self.current_utterance_id}
 
     def _recover_confirmations(self):
         """前回の起動で終わらなかった確認を片付ける。Claude は呼ばない。
@@ -1496,14 +1534,24 @@ class ChatSession:
             if not recorded:
                 self.messages.pop()
             raise
+        replied_at = sources.now_iso()
         self.messages.append({"role": "assistant", "content": reply})
         if self.history_path:
+            # 回答 AI へ渡す self.messages には出典の項目を入れず、会話原文へ書く行にだけ付ける（MVP19）
+            lines = []
+            if not recorded:
+                lines.append(
+                    self._stamp(self.messages[-2], sources.SPEAKER_USER, self.input_received_at or replied_at)
+                )
+            lines.append(self._stamp(self.messages[-1], sources.SPEAKER_ASSISTANT, replied_at))
             try:
-                append_history(self.history_path, self.messages[-1:] if recorded else self.messages[-2:])
+                append_history(self.history_path, lines)
             except HistoryError as e:
                 # 応答自体は得られているので、呼び出し側が表示できるように渡す
                 e.reply = reply
                 raise
+            if not recorded:
+                self.current_utterance_id = lines[0]["id"]
         return reply
 
     def remember(self, user_text):
@@ -1538,7 +1586,8 @@ class ChatSession:
 
         if accepted:
             try:
-                append_memories(self.memory_path, accepted)
+                # 根拠にした発言の ID はファイルの行にだけ付ける（読み込み load_memories は従来の3項目だけを返す。MVP19）
+                append_memories(self.memory_path, [self._with_utterance(m) for m in accepted])
             except MemoryStoreError as e:
                 return [], warnings + [str(e)]
             self.memories.extend(accepted)
@@ -1570,7 +1619,9 @@ class ChatSession:
             self.working_memory = updated
             if self.working_memory_history_path:
                 try:
-                    append_working_memory_history(self.working_memory_history_path, changes)
+                    append_working_memory_history(
+                        self.working_memory_history_path, [self._with_utterance(c) for c in changes]
+                    )
                 except WorkingMemoryError as e:
                     # 現在状態は保存できているので、変更は有効なまま警告だけ返す
                     warnings.append(str(e))
@@ -1677,6 +1728,7 @@ class ChatSession:
             full_recent,
             self.turn_started_at or timestamp_now(),
             timestamp_now(),
+            utterance_id=self.current_utterance_id,
         )
         warnings += rejected
         if not events:
@@ -1899,7 +1951,8 @@ class ChatSession:
         )
         warnings += rejected
         changes = [c for c in results if c["operation"] in (OP_ADD, OP_REPLACE)]
-        held = [c for c in results if c["operation"] == OP_PENDING]
+        # 根拠にした発言の ID は、変更履歴のイベントと保留に記録する（現在値のファイルの形式は変えない。MVP19）
+        held = [self._with_utterance(c) for c in results if c["operation"] == OP_PENDING]
         if changes:
             try:
                 save_memory_state(self.memory_state_path, updated)
@@ -1910,7 +1963,9 @@ class ChatSession:
                 self.memory_state = updated
                 if self.memory_history_path:
                     try:
-                        append_memory_history(self.memory_history_path, changes, timestamp)
+                        append_memory_history(
+                            self.memory_history_path, [self._with_utterance(c) for c in changes], timestamp
+                        )
                     except StructuredMemoryError as e:
                         # 現在値は保存できているので、変更は有効なまま警告だけ返す
                         warnings.append(str(e))

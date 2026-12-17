@@ -763,7 +763,7 @@ def test_add_replace_remove_events_are_written_to_history(paths):
     assert [i["text"] for i in saved["acceptance_criteria"]] == [ALL_DONE]
     # 履歴には「以前存在した」ことと「後から消した」ことが残る
     history = load_working_memory_history(paths[3])
-    assert without_timestamp(history) == [
+    assert without_source(without_timestamp(history)) == [
         {"operation": "add", "field": "scope", "text": PROD, "evidence": "商用環境"},
         {"operation": "add", "field": "scope", "text": VERIFY, "evidence": "検証環境"},
         {"operation": "add", "field": "scope", "text": DEV, "evidence": "開発環境"},
@@ -1006,3 +1006,9 @@ def test_extraction_prompt_asks_for_remove_instead_of_negative_items():
     assert "対象外にする・不要にする・外すという発言は remove" in prompt
     assert "否定の内容を add" in prompt
     assert "推測で変更しないでください" in prompt
+
+
+def without_source(records):
+    """MVP19: 根拠にした発言の ID（utterance_id）が付いていることを確かめ、従来の項目だけを返す。"""
+    assert all(isinstance(r.get("utterance_id"), str) and r["utterance_id"] for r in records)
+    return [{k: v for k, v in r.items() if k != "utterance_id"} for r in records]

@@ -17,6 +17,10 @@
   すべて確認待ち（proposal）にし、利用者が /confirm で y/N を答えたときだけ実行する
 - プロジェクトは Python が決める（起動時の設定）。AI にプロジェクトを推測させない
 
+出典（MVP19）:
+- utterance_id: 根拠にした発言の、会話原文の発言 ID（sources.py）。会話原文に保存できた発言のときだけ記録する。
+  MVP18 までの記録には無い（発言の本文 utterance と照合はできるが、ID を推測して補わない）
+
 日時の区別:
 - uttered_at: ユーザーが発言した日時（入力を受け付けた時刻）
 - recorded_at / updated_at / イベントの timestamp: この記憶に登録・変更した日時
@@ -257,6 +261,7 @@ def replay(events):
                 "context_source": event.get("context_source"),
                 "target_sources": list(event.get("target_sources") or []),
                 "utterance": event.get("utterance"),
+                "utterance_id": event.get("utterance_id"),
                 "related": list(event.get("related") or []),
                 "uttered_at": event.get("uttered_at"),
                 "recorded_at": event.get("timestamp"),
@@ -296,6 +301,7 @@ def replay(events):
                 "change_reason": event.get("change_reason"),
                 "evidence": event.get("evidence"),
                 "utterance": event.get("utterance"),
+                "utterance_id": event.get("utterance_id"),
                 "uttered_at": event.get("uttered_at"),
                 "recorded_at": event.get("timestamp"),
                 "proposal_id": event.get("proposal_id"),
@@ -542,7 +548,7 @@ def _source_of(value, user_text, recent_texts, decisions):
     return None
 
 
-def plan_extraction(state, project, candidates, user_text, recent_texts, uttered_at, timestamp):
+def plan_extraction(state, project, candidates, user_text, recent_texts, uttered_at, timestamp, utterance_id=None):
     """AI の候補を検証し、(追記するイベントのリスト, 警告のリスト) を返す。状態は変えない。
 
     - 根拠（evidence）が現在の発言に一字一句無い候補は捨てる（過去の発言を新しい判断として再登録しない）
@@ -658,6 +664,8 @@ def plan_extraction(state, project, candidates, user_text, recent_texts, uttered
             "uttered_at": uttered_at,
             "timestamp": timestamp,
         }
+        if utterance_id:
+            common["utterance_id"] = utterance_id
         new_decision = None
         if operation != OP_END:
             if any(_same_statement(statement, s) for s in added_statements):
@@ -727,6 +735,7 @@ def plan_confirmation(state, proposal_id, approval_input, presented, timestamp):
         "change_reason": proposal.get("change_reason"),
         "evidence": proposal.get("evidence"),
         "utterance": proposal.get("utterance"),
+        **({"utterance_id": proposal["utterance_id"]} if proposal.get("utterance_id") else {}),
         "uttered_at": proposal.get("uttered_at"),
         "project": proposal.get("project"),
         "presented": presented,

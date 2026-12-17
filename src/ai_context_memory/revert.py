@@ -34,6 +34,7 @@ from .structured_memory import (
     OP_ADD,
     OP_REPLACE,
     PENDING_KEYS,
+    PENDING_OPTIONAL_KEYS,
     PENDING_STATUS_RESOLVED,
     PENDING_STATUS_REVERTED,
     PENDING_STATUS_UNRESOLVED,
@@ -381,6 +382,8 @@ def _reopened_pending(revert, original, restored, number, timestamp):
     )
     if restored is not None:
         fields.update(target_value=restored["value"], target_updated_at=restored["updated_at"])
+    # 同じ発言の保留なので、根拠の発言 ID（MVP19）も引き継ぐ。元の保留に無ければ付けない（推測で補わない）
+    fields.update({k: original[k] for k in PENDING_OPTIONAL_KEYS if original.get(k)})
     return fields
 
 

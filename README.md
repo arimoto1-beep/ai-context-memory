@@ -2,7 +2,17 @@
 
 「忘れないAI」を段階的に作っていくPoCです。
 
-## 現在の状態: MVP18 完了（忘れないAI自身への適用と、記録の自動更新）
+## 現在の状態: MVP19（記憶の出典管理と性能評価基盤）
+
+連携を増やす前に、忘れないAI本体の記憶が正しいか・どれだけ使えるかを確かめられるようにする段階です（2026-12-16 に実装・評価）。設計・評価・残る制約は [docs/mvp-19.md](docs/mvp-19.md) にあります。
+
+- **会話原文の出典の項目**：新しく書く行に、発言 ID・セッション ID・ターン・通し番号・発言者（user / assistant / system）・発言日時と記録日時（タイムゾーンつき）・プロジェクト・取り込み元を付ける（`sources.py`）。既存の行は書き換えず、古い形式の行も読める（項目は「不明」のまま。推測しない）。発言で述べられた出来事の時期は項目にしない
+- **記憶から根拠の発言への参照**：従来の記憶・長期状態の変更履歴・保留・作業記憶の変更履歴・判断に `utterance_id`。現在値のファイルの形式は変えない（点検は変更履歴から出典を求める）。MVP18 までの記憶の出典は確定しない
+- **点検 `acm-audit`**（AI を使わない、読み取り専用。報告だけで、修正・削除・統合をしない）：ログの破損、発言 ID の参照先・重複・順序、根拠の文が参照先の発言にあるか、プロジェクトの混在、完全一致の重複、長く残る保留・確認待ち、一時的な判断の経過日数。意味の矛盾などは「未検証」と明記する。使い方は「[記憶の点検](#記憶の点検acm-audit)」の節
+- **記憶性能の基準評価**（`benchmarks/`）：登録・検索・回答の段階を分け、記憶 20〜5,000 件で、Python だけの評価と実 AI の評価（予備試験で試行回数を決め、合計 771 試行）を行った。小さな記憶と実際の登録では、プロジェクト間の混同を除き、採点の誤判定を直すとすべての観点で正しかった
+- **見つかったこと**：従来の記憶にプロジェクトの欄が無く、別のプロジェクトの発言から作った記憶が回答 AI に渡る。5,000 件では有効な判断の 20 件の上限で古い正解の判断が渡らない。検索の関数は本文に無い言い換えの語では見つけない（検索プランナーの語に頼る）
+
+## MVP18（忘れないAI自身への適用と、記録の自動更新）
 
 このリポジトリの開発に MVP17 の読み取り連携を使い（判断 10 件を登録）、運用で見つかった問題を直しました（2026-12-16 に完了）。調査・設計・評価・実際の VS Code での確認は [docs/mvp-18.md](docs/mvp-18.md) にあります。
 
@@ -429,6 +439,30 @@ $env:ACM_MODEL = "sonnet"
 
 呼び出し回数は最適化していません。
 
+## 記憶の点検（acm-audit）
+
+MVP19。記憶のディレクトリ（`data/` など）を、AI を使わずに点検して報告します。ファイルを作らず、書き換えず、記憶を修正・削除・統合しません。
+
+```powershell
+python -m ai_context_memory.audit --data-dir data
+python -m ai_context_memory.audit --data-dir data --decisions data\decisions.jsonl --project alpha --json
+acm-audit --data-dir data        # pip install -e . の後
+```
+
+| オプション | 内容 |
+|---|---|
+| `--data-dir`（必須） | 記憶のディレクトリ。`conversation.jsonl`・`memories.jsonl`・長期状態・保留・作業記憶・確認と取り消しのログを読む（無いファイルは「無い」と報告する） |
+| `--decisions` | 判断の記憶（既定は `--data-dir` の中の `decisions.jsonl`） |
+| `--project` | 判断の点検をこのプロジェクトに限る |
+| `--now` | 経過日数の基準（タイムゾーンつきの ISO 日時。既定は実行時刻） |
+| `--stale-days` | 長く残っている保留・確認待ちの日数（既定 14） |
+| `--json` / `--max-findings` | JSON で出す / text で示す件数の上限 |
+
+- 結果は 不整合（error）・要確認（warning）・報告（info）。終了コードは、不整合があれば 1、無ければ 0
+- 発言 ID の無い記憶（MVP18 までの記憶）は、根拠の文を会話原文から探して候補の数で分類するだけで、出典を確定しない
+- 意味の矛盾・意味の重複・要約が根拠の意味と合っているか・発言の内容が事実か・一時的な判断が終わったかは確かめない（報告の「未検証」に書く）
+- 実行中に別のプロセスが書き込むと、読み込みの途中の状態を報告することがある（ロックはしない）
+
 ## 開発AIとの読み取り連携（acm-context）
 
 MVP17。判断の記憶（`decisions.jsonl`）を、開発AI（Claude Code など）が読み取り専用で受け取るための CLI です。対話（`python -m ai_context_memory`）とは別に動き、記憶を書き換えず、AI も呼びません。
@@ -619,7 +653,23 @@ $env:ACM_LONG_TERM_MEMORY_REVERTS_FILE = "D:\work\trial\long_term_memory_reverts
 
 ### 会話原文（conversation.jsonl）
 
-- 形式: JSONL。1行が1メッセージ（`{"role": "user", "content": "..."}`）
+- 形式: JSONL。1行が1メッセージ（`{"role": "user", "content": "..."}`）。MVP19 から、新しく書く行に出典の項目を付ける（既存の行は書き換えない）
+
+  ```jsonl
+  {"role": "user", "content": "趣味は登山です。", "id": "20261216T221500-3f9a2b1c4d5e.0001", "session_id": "20261216T221500-3f9a2b1c4d5e", "turn": 1, "seq": 1, "speaker": "user", "uttered_at": "2026-12-16T22:15:03+09:00", "recorded_at": "2026-12-16T22:15:10+09:00", "project": "alpha", "source": "cli", "record_format": 2}
+  ```
+
+  | フィールド | 内容 |
+  |---|---|
+  | `id` | 発言 ID（セッション ID と行の通し番号）。記憶は根拠にした発言をこの ID で参照する（`utterance_id`） |
+  | `session_id` | 対話の起動ごとの ID（起動時刻とランダムな値） |
+  | `turn` / `seq` | セッション内の入力の番号 / 行の通し番号（書けなかった行の番号は欠番になる） |
+  | `speaker` | `user`（利用者の入力）/ `assistant`（回答 AI の応答）/ `system`（確認の質問など、CLI が表示したもの）。`role` は回答 AI へ渡す形で従来どおり |
+  | `uttered_at` / `recorded_at` | 発言日時（入力を受け付けた・応答を受け取った・表示した日時）/ 会話原文に書いた日時。どちらもタイムゾーンつき |
+  | `project` | そのセッションのプロジェクト（`ACM_PROJECT`。未指定は `null`。推測しない） |
+  | `source` | 取り込み元（対話の CLI は `cli`） |
+
+  発言で述べられた出来事の時期（「来月」など）は項目にしない。発言日時・記録日時を出来事の時期として扱わない。古い形式の行（`role` と `content` だけ）も読み込め、発言 ID・日時・セッション・プロジェクトは「不明」のまま扱う（推測で補わない）
 - 保存タイミング: AIの応答が正常に返るたびに、user / assistant の1ターンを追記する。`exit` / `quit` やエラーになったターンは保存しない
 - 保存に失敗した場合は、応答を表示したうえでエラーを表示し、会話を続行する（そのターンは原文が残らないので、記憶抽出も行わない）
 
@@ -638,6 +688,7 @@ MVP2 で保存した `conversation.jsonl` はそのまま残りますが、そ�
   | `text` | 記憶内容 |
   | `origin` | 誰の発言が元か。現段階では常に `user` |
   | `evidence` | 根拠となった原文。元のユーザー発言からの抜き出し |
+  | `utterance_id` | 根拠にした発言の、会話原文の発言 ID（MVP19。会話原文に保存できた発言のときだけ。MVP18 までの記憶には無い） |
 
 - 抽出タイミング: 通常の応答が返り、会話原文を保存できたあとに、そのユーザー発言1つだけを入力として、別の `claude -p` 呼び出しで抽出する。AIの発言や過去の会話は抽出の入力に含めない
 - 「それに決めます」のように、その発言だけでは意味が確定しないものは記憶されない
@@ -1290,6 +1341,17 @@ AI> 最近、「今は名古屋に住んでいます」と伺っています。�
 python -m pytest
 ```
 
+記憶性能の評価（MVP19。`benchmarks/`、製品のパッケージには含めない）:
+
+```powershell
+python -X utf8 -m benchmarks.python_eval --out <結果のディレクトリ>          # AI を呼ばない
+python -X utf8 -m benchmarks.ai_eval plan --out <dir> --name <計画> --kind question --store gold --scale 1000 --reps 10
+python -X utf8 -m benchmarks.ai_eval run --out <dir> --workers 3              # 実際の claude -p（サブスクリプション）を呼ぶ
+python -X utf8 -m benchmarks.ai_eval analyze --out <dir>
+```
+
+実 AI の評価は、API キーの環境変数が設定されていると始めません。試行ごとに一時ストアと生の入出力を `<dir>/trials/` に保存し、始めた試行は再実行しません。実行ごとの条件（コードの版・claude CLI の版・正解ストアの版など）を `<dir>/runs/` に記録します。正解ストアは乱数の種と固定の日時から決定的に作ります。古い版の正解ストアで同じ条件を再実行するときは、保存したストアを `<dir>/stores/` に複製し、`plan --dataset-version <版>` を付けます（手順は [docs/mvp-19.md](docs/mvp-19.md) の 13.5）。
+
 テストは `subprocess` / Claude をモックして実行するため、`claude` を起動せず、利用枠も消費しません。保存先には pytest の一時ディレクトリを使うため、`data/` にも触れません。
 
 ## 構成
@@ -1308,8 +1370,10 @@ src/ai_context_memory/
   decisions.py 判断の記憶（MVP16）: イベントログの読み込み（`parse_log`）・再構築・抽出の検証・確認・取り消し
   context.py   開発AI向けの読み取り専用インターフェース（MVP17）: 取得状態・鮮度・上限・リポジトリとの照合
   context_cli.py  acm-context（MVP17）: context / show / search / pending、text / JSON、--hook
+  sources.py   会話原文の出典の項目（MVP19）: 付与、寛容な読み込み、本文の一致による根拠の候補の分類
+  audit.py     acm-audit（MVP19）: AI を使わない読み取り専用の点検
   cli.py       対話ループ（入力・表示・終了・エラー表示）
   __main__.py  python -m ai_context_memory の入口
 tests/
-  test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
+  test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
 ```

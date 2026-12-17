@@ -15,11 +15,12 @@ dev = ["pytest"]
 [project.scripts]
 ai-context-memory = "ai_context_memory.cli:main"
 acm-context = "ai_context_memory.context_cli:main"
+acm-audit = "ai_context_memory.audit:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 addopts = "--basetemp=.pytest-tmp"
