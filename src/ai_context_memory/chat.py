@@ -127,6 +127,8 @@ from .structured_memory import apply_candidates as apply_structured_candidates
 from .working_memory import (
     WorkingMemoryError,
     append_working_memory_history,
+    count_items,
+    project_working_memory_paths,
     apply_candidates,
     empty_working_memory,
     load_working_memory,
@@ -238,6 +240,7 @@ class ChatSession:
         decision_path=None,
         project=None,
         include_unknown_memories=False,
+        member_id=None,
     ):
         """history_path へは会話原文を追記するだけで、読み戻さない。
 
@@ -258,6 +261,11 @@ class ChatSession:
         判断の記憶を読み込めなくても起動は止めず、そのセッションでは判断を書き込まない（decision_problem）。
         include_unknown_memories が真なら、プロジェクトを指定したセッションでも、プロジェクトの記録が無い従来の記憶
         （MVP18 までの記憶）を検索の対象にする（利用者が明示したときだけ。CLI では環境変数 ACM_INCLUDE_UNKNOWN_MEMORIES）。
+        member_id（MVP21）は、このセッションの記録を作るメンバーの ID（CLI では環境変数 ACM_MEMBER_ID。未設定は None）。
+        会話原文の新しい行に記録する。記憶の所属（どのメンバーの記録か）は、根拠の発言 ID からこの項目をたどって決める。
+        作業記憶（MVP21）：project を指定したセッションでは、working_memory_path / working_memory_history_path から決まる
+        プロジェクトごとのファイル（working_memory.project_paths）を読み書きし、指定したファイル自体（所属の記録が無い作業記憶）は
+        読み書きしない。未指定のセッションは、これまでどおり指定したファイルを使う。
 
         このクラスはファイルの排他を取らない。同じファイルへ書き込む ChatSession を複数のプロセスで同時に使わないこと
         （対話の CLI は起動時に locking.WriterLock を取る。判断 d007）。
@@ -265,12 +273,22 @@ class ChatSession:
         self.llm = llm
         self.history_path = history_path
         self.memory_path = memory_path
+        # MVP21: プロジェクトを指定したセッションの作業記憶は、プロジェクトごとのファイルにする（別のプロジェクトの作業記憶を
+        # 読まない・書かない）。所属の記録が無い作業記憶（指定したファイル。MVP20 までの作業記憶）は、件数だけを示して使わない
+        self.unscoped_working_memory_path = None
+        if project is not None and working_memory_path:
+            self.unscoped_working_memory_path = working_memory_path
+            working_memory_path, project_history_path = project_working_memory_paths(
+                working_memory_path, working_memory_history_path, project
+            )
+            working_memory_history_path = project_history_path
         self.working_memory_path = working_memory_path
         self.working_memory_history_path = working_memory_history_path
         # 今回の起動からの会話だけ。再起動前の会話はここへ戻さない
         self.messages = []
         self.project = project
         self.include_unknown_memories = include_unknown_memories
+        self.member_id = member_id
         # 出典（会話原文）を読めず、utterance_id だけの記憶のプロジェクトを確かめられなかった理由（読めたら None）
         self.memory_source_problem = None
         # 従来の記憶（3項目）と、それぞれのプロジェクトの範囲（MVP20。memory.memory_scope）。検索は範囲で絞る
@@ -279,10 +297,19 @@ class ChatSession:
         if memory_path:
             self._load_memories(memory_path, history_path)
         self.working_memory = (
-            load_working_memory(working_memory_path)
+            load_working_memory(working_memory_path, project=project)
             if working_memory_path
             else empty_working_memory()
         )
+        # 使わなかった、所属の記録が無い作業記憶の件数（読めなければ None と理由）
+        self.unscoped_working_memory_count = 0
+        self.unscoped_working_memory_problem = None
+        if self.unscoped_working_memory_path:
+            try:
+                self.unscoped_working_memory_count = count_items(load_working_memory(self.unscoped_working_memory_path))
+            except WorkingMemoryError as e:
+                self.unscoped_working_memory_count = None
+                self.unscoped_working_memory_problem = str(e)
         self.memory_state_path = memory_state_path
         self.memory_history_path = memory_history_path
         self.memory_state = load_memory_state(memory_state_path) if memory_state_path else []
@@ -467,6 +494,7 @@ class ChatSession:
             uttered_at=uttered_at,
             recorded_at=sources.now_iso(),
             project=self.project,
+            member_id=self.member_id,
         )
 
     def _with_utterance(self, record):
@@ -1696,14 +1724,17 @@ class ChatSession:
         updated, changes, warnings = apply_candidates(self.working_memory, candidates, user_text)
         if changes:
             try:
-                save_working_memory(self.working_memory_path, updated)
+                # プロジェクトを指定したセッションは、プロジェクトごとのファイルとして書く（MVP21）
+                save_working_memory(self.working_memory_path, updated, project=self.project)
             except WorkingMemoryError as e:
                 return [], warnings + [str(e)]
             self.working_memory = updated
             if self.working_memory_history_path:
                 try:
                     append_working_memory_history(
-                        self.working_memory_history_path, [self._with_utterance(c) for c in changes]
+                        self.working_memory_history_path,
+                        [{**self._with_utterance(c), **({"project": self.project} if self.project is not None else {})}
+                         for c in changes],
                     )
                 except WorkingMemoryError as e:
                     # 現在状態は保存できているので、変更は有効なまま警告だけ返す

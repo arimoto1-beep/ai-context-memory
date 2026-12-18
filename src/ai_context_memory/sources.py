@@ -14,6 +14,9 @@ MVP19 から、新しく書く行に次の項目を足す。既存の行は書�
 - project: そのセッションのプロジェクト（利用者が ACM_PROJECT で指定したもの。未指定は null。推測しない）
 - source: 取り込み元（対話の CLI は cli）
 - record_format: 2
+- member_id（MVP21）: その記録を作ったメンバーの ID（利用者が ACM_MEMBER_ID で設定したもの。未設定は null）。
+  記憶の所属（どのメンバーの記録か）の基盤。Git のユーザー情報などから推測しない。MVP21 より前の行には項目が無い（不明）。
+  発言者（speaker）は役割で、member_id は記録の持ち主。対話の CLI では、利用者の入力の発言者は member_id のメンバーである
 
 日時はどれも ISO 8601 の UTC からの差つき（+09:00 など）で、タイムゾーンを含む。
 **現実の出来事の時期（「来月引っ越す」の来月など）は、会話原文の項目にしない。** 発言の本文にあるだけで、
@@ -25,6 +28,7 @@ MVP19 から、新しく書く行に次の項目を足す。既存の行は書�
 """
 
 import json
+import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
@@ -49,7 +53,27 @@ METADATA_KEYS = (
     "project",
     "source",
     "record_format",
+    "member_id",  # MVP21。任意（MVP20 までの形式 2 の行には無い）
 )
+
+# メンバー ID の形（MVP21）。共有するときにファイル名の一部になりうるので、英数字と . _ - だけ
+MEMBER_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+class MemberIdError(ValueError):
+    """メンバー ID の形が不正。メッセージはそのままユーザーに表示できる。"""
+
+
+def member_id_from_env(value):
+    """環境変数などから得たメンバー ID を検証して返す。空なら None（未設定）。推測で補わない。"""
+    if value is None or not value.strip():
+        return None
+    name = value.strip()
+    if not MEMBER_ID_PATTERN.fullmatch(name):
+        raise MemberIdError(
+            f"メンバー ID が不正です（英数字で始まり、英数字と . _ - だけの 64 文字以内）: {name!r}"
+        )
+    return name
 
 # 根拠の候補の分類（発言 ID が無い記憶の根拠を、本文の一致で探したとき）
 MATCH_NONE = "none"  # 根拠の文を含む発言が無い
@@ -108,6 +132,8 @@ class ConversationRecord:
     project: str = None
     project_known: bool = False  # project の項目があったか（null は「未指定」、項目なしは「不明」）
     source: str = None
+    member_id: str = None  # MVP21。記録を作ったメンバー（未設定・不明は None）
+    member_known: bool = False  # member_id の項目があったか（null は「未設定」、項目なしは「不明」）
     extra: dict = field(default_factory=dict)  # 確認・取り消しの項目など
     problems: list = field(default_factory=list)  # 出典の項目の形の問題
 
@@ -141,8 +167,11 @@ class ConversationLog:
         return index
 
 
-def stamp(entry, *, session_id, seq, turn, speaker, uttered_at, recorded_at, project, source=SOURCE_CLI):
-    """会話原文へ書く1行に、出典の項目を足した新しい辞書を返す。entry（role / content など）は変えない。"""
+def stamp(entry, *, session_id, seq, turn, speaker, uttered_at, recorded_at, project, source=SOURCE_CLI, member_id=None):
+    """会話原文へ書く1行に、出典の項目を足した新しい辞書を返す。entry（role / content など）は変えない。
+
+    member_id（MVP21）は常に書く（未設定は null）。項目の無い行（MVP20 まで）は「不明」として区別する。
+    """
     return {
         **entry,
         "id": utterance_id(session_id, seq),
@@ -155,6 +184,7 @@ def stamp(entry, *, session_id, seq, turn, speaker, uttered_at, recorded_at, pro
         "project": project,
         "source": source,
         "record_format": RECORD_FORMAT,
+        "member_id": member_id,
     }
 
 
@@ -179,6 +209,10 @@ def _metadata_problems(data):
         problems.append("project が文字列か null ではありません")
     if not (isinstance(data.get("source"), str) and data["source"].strip()):
         problems.append("source が無いか文字列ではありません")
+    if "member_id" in data and data["member_id"] is not None and not (
+        isinstance(data["member_id"], str) and MEMBER_ID_PATTERN.fullmatch(data["member_id"])
+    ):
+        problems.append("member_id が null か、正しい形のメンバー ID ではありません")
     if data.get("speaker") == SPEAKER_USER and data.get("role") != "user":
         problems.append("speaker が user なのに role が user ではありません")
     if data.get("speaker") in (SPEAKER_ASSISTANT, SPEAKER_SYSTEM) and data.get("role") != "assistant":
@@ -221,6 +255,11 @@ def parse_record(data, line):
         project=data.get("project") if isinstance(data.get("project"), str) else None,
         project_known="project" in data and (data["project"] is None or isinstance(data["project"], str)),
         source=text("source"),
+        member_id=data.get("member_id") if isinstance(data.get("member_id"), str)
+        and MEMBER_ID_PATTERN.fullmatch(data["member_id"]) else None,
+        member_known="member_id" in data and (
+            data["member_id"] is None or (isinstance(data["member_id"], str) and bool(MEMBER_ID_PATTERN.fullmatch(data["member_id"])))
+        ),
         extra=extra,
         problems=problems,
     )

@@ -301,3 +301,19 @@ def test_writing_into_the_real_data_directory_is_refused_during_tests():
     with pytest.raises(PermissionError):
         (REPO_DATA / "made-by-a-test").mkdir()
     assert not target.exists() and not (REPO_DATA / "made-by-a-test").exists()
+
+
+# --- メンバー ID（MVP21） ---
+
+
+def test_main_shows_the_member_and_refuses_an_invalid_one(main_env, monkeypatch, capsys):
+    assert cli.main() == 0
+    assert "メンバー: 未設定（ACM_MEMBER_ID で設定できます）" in capsys.readouterr().out
+    monkeypatch.setenv("ACM_MEMBER_ID", "alice")
+    monkeypatch.setattr(cli.sys, "stdin", FakeStdin("exit\n"))
+    assert cli.main() == 0
+    assert "メンバー: alice" in capsys.readouterr().out
+    monkeypatch.setenv("ACM_MEMBER_ID", "alice smith")
+    monkeypatch.setattr(cli.sys, "stdin", FakeStdin("exit\n"))
+    assert cli.main() == 1
+    assert "[エラー] メンバー ID が不正です" in capsys.readouterr().out

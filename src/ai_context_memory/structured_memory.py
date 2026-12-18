@@ -94,7 +94,10 @@ PENDING_KEYS = (
 )
 PENDING_REQUIRED_KEYS = ("id", "subject", "evidence", "created_at")
 # MVP19: 保留の根拠にした発言の、会話原文の発言 ID（sources.py）。ある保留だけが持つ（MVP18 までの保留には無い）
-PENDING_OPTIONAL_KEYS = ("utterance_id",)
+# MVP21: 保留にした発言の時期についての、抽出AIの判断（temporal_scope）。current 以外（予定・一時的・過去）と記録された保留は、
+# 確認（/confirm）で現在の値として確定させない（confirmation.resolution_problem）。MVP20 までの保留には無い
+PENDING_OPTIONAL_KEYS = ("utterance_id", "temporal_scope")
+NON_CURRENT_TEMPORAL_SCOPES = {"future": "これからの予定", "temporary": "一時的な状況", "past": "過去のこと"}
 
 # MVP15: 関係判断AI（抽出AI）へ渡す長期状態の範囲。属性数（番号付きの key は番号の無い key にまとめた数）で決める。
 # EXTRACTION_FULL_MAX_ATTRIBUTES 以下: 従来どおり現在値をすべて渡す（VIEW_FULL）。
@@ -512,6 +515,23 @@ def replace_hold_reason(candidate, current, user_text):
     return None
 
 
+def coexist_hold_reason(candidate):
+    """新しい属性の追加（coexist）を現在値として確定してよければ None、保留にするならその理由を返す（MVP21）。
+
+    AI の temporal_scope は自己申告なので、replace と同じく止める方向にだけ使う：current 以外（future / temporary / past）と、
+    判断が無いときは、現在値にしない。current でも、発言が現在の事実を述べていることを Python が確かめたわけではない。
+    MVP20 の再評価で、予定の発言（「来月、大阪支社へ転勤する予定です。」）を、AI は temporal_scope: future と判断しながら、
+    属性名 work_location の現在値として登録していた（予定を示す属性名を付けたモデルでは起きなかった）。
+    """
+    scope = candidate.get("temporal_scope")
+    if scope == TEMPORAL_SCOPE_CURRENT:
+        return None
+    labels = NON_CURRENT_TEMPORAL_SCOPES
+    if scope in labels:
+        return f"現在の状態ではなく{labels[scope]}と判断されたため、現在の値としては追加しません（temporal_scope: {scope}）"
+    return f"現在の状態についての発言か判断されていないため、現在の値としては追加しません（temporal_scope: {scope}）"
+
+
 def _same_value(a, b):
     return normalize(" ".join(a.split())) == normalize(" ".join(b.split()))
 
@@ -522,7 +542,7 @@ def _held(candidate, target_key, target, hold_reason):
     if question is None and target is not None:
         # 格下げした replace には質問が無いことがある。推測を含まない、既存の値を確かめる質問にする
         question = neutral_question(target["value"])
-    return {
+    held = {
         "operation": OP_PENDING,
         "subject": candidate["subject"],
         "target_key": target_key,
@@ -537,6 +557,10 @@ def _held(candidate, target_key, target, hold_reason):
         "reason": _text(candidate, "reason"),
         "confirmation_question": question,
     }
+    if candidate.get("temporal_scope") in NON_CURRENT_TEMPORAL_SCOPES:
+        # MVP21: 予定・一時的・過去と判断された発言を、後の確認で現在の値にしないために残す（それ以外は記録しない）
+        held["temporal_scope"] = candidate["temporal_scope"]
+    return held
 
 
 def attributes_in_text(items, text):
@@ -615,7 +639,9 @@ def apply_candidates(items, candidates, user_text, timestamp, new_key_hold=None,
 
     元の items は書き換えない。AIの判断（decision）ごとに、ここで許された状態遷移だけを実行する。
     - replace: replace_hold_reason の条件をすべて満たすときだけ置き換える。満たさなければ保留
-    - coexist: Current に無い key への追加だけ。既存の key と衝突したら上書きせず、同じ値なら何もしない、違えば保留
+    - coexist: Current に無い key への追加だけ。既存の key と衝突したら上書きせず、同じ値なら何もしない、違えば保留。
+      MVP21: 新しい key の追加は、AI が発言を現在の状態（temporal_scope: current）と判断したときだけ。予定（future）・
+      一時的な状況（temporary）・過去（past）・判断なしは、現在値にせず保留にする（coexist_hold_reason）
     - pending: 現在値を変えずに保留
     - no_change: 何もしない
     items には、AIへ見せた範囲によらず、現在値の全量を渡す（検証は全量に対して行う）。
@@ -715,6 +741,11 @@ def apply_candidates(items, candidates, user_text, timestamp, new_key_hold=None,
                         f"proposed_key の {subject}.{key} は既に現在の長期状態にあり、上書きしません",
                     )
                 )
+            continue
+        scope_reason = coexist_hold_reason(candidate)
+        if scope_reason:
+            # 予定や過去のことを、現在の事実として確定しない（MVP21。予定であることが属性名の付け方に左右されないように）
+            changes.append(_held(candidate, target_key, target, scope_reason))
             continue
         if new_key_hold or write_hold:
             # 見落とした既存の属性と同じ意味かもしれないので、新しい属性としては確定させない

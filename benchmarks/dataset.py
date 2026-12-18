@@ -23,10 +23,12 @@ from pathlib import Path
 
 from ai_context_memory import decisions as decision_memory
 from ai_context_memory import sources
+from ai_context_memory.working_memory import project_working_memory_paths
 
 TZ = datetime.fromisoformat("2026-10-01T00:00:00+09:00").tzinfo
 # 正解ストアの版。内容を変えたら上げる（評価の出力先では、版ごとに別のストアを作る）
-DATASET_VERSION = 3
+# 版 4（MVP21）：作業記憶を、製品と同じくプロジェクトごとのファイルに書く（内容は版 3 と同じ）
+DATASET_VERSION = 4
 PROJECT = "alpha"
 OTHER_PROJECT = "beta"
 
@@ -350,8 +352,9 @@ class StoreWriter:
         self.state = {}
         self.history = []
         self.pending = []
-        self.working = {"mission": [], "scope": [], "acceptance_criteria": []}
-        self.working_history = []
+        # 作業記憶はプロジェクトごと（MVP21）。None は所属の記録が無い作業記憶（指定されたファイルそのもの）
+        self.working = {}
+        self.working_history = {}
         self.decision_lines = []
         self.sessions = {}
         self.ids = {}
@@ -380,8 +383,17 @@ class StoreWriter:
         (self.folder / "long_term_memory_state.json").write_text(json.dumps({"items": items}, ensure_ascii=False, indent=1), encoding="utf-8")
         jsonl("long_term_memory_history.jsonl", self.history)
         (self.folder / "long_term_memory_pending.json").write_text(json.dumps({"items": self.pending}, ensure_ascii=False, indent=1), encoding="utf-8")
-        (self.folder / "working_memory.json").write_text(json.dumps(self.working, ensure_ascii=False, indent=1), encoding="utf-8")
-        jsonl("working_memory_history.jsonl", self.working_history)
+        empty = {"mission": [], "scope": [], "acceptance_criteria": []}
+        (self.folder / "working_memory.json").write_text(json.dumps(self.working.get(None, empty), ensure_ascii=False, indent=1),
+                                                         encoding="utf-8")
+        jsonl("working_memory_history.jsonl", self.working_history.get(None, []))
+        for project, working in self.working.items():
+            if project is None:
+                continue
+            current, history = project_working_memory_paths(self.folder / "working_memory.json",
+                                                            self.folder / "working_memory_history.jsonl", project)
+            current.write_text(json.dumps({"project": project, **working}, ensure_ascii=False, indent=1), encoding="utf-8")
+            jsonl(history.name, self.working_history.get(project, []))
         (self.folder / "decisions.jsonl").write_text("".join(self.decision_lines), encoding="utf-8")
 
 
@@ -432,9 +444,12 @@ def build_store(folder, total, seed=19):
                      "reopened_from": None, "reopened_by": None, "utterance_id": uid}
                 )
             for k, field_name, text, evidence in [w for w in GOLD_WORKING if w[0] == key]:
-                writer.working[field_name].append({"text": text, "evidence": evidence})
-                writer.working_history.append({"timestamp": when, "operation": "add", "field": field_name, "text": text,
-                                               "evidence": evidence, "utterance_id": uid})
+                # 製品と同じく、発言したセッションのプロジェクトの作業記憶にする（MVP21）
+                working = writer.working.setdefault(project, {"mission": [], "scope": [], "acceptance_criteria": []})
+                working[field_name].append({"text": text, "evidence": evidence})
+                writer.working_history.setdefault(project, []).append(
+                    {"timestamp": when, "operation": "add", "field": field_name, "text": text, "evidence": evidence,
+                     "utterance_id": uid, "project": project})
             for k, candidate in [d for d in GOLD_DECISIONS if d[0] == key]:
                 state = decision_memory.replay(all_events)
                 full = {"operation": "add", "context_evidence": None, "target_decision_id": None, "end_evidence": None,

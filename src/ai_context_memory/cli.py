@@ -13,6 +13,7 @@ from .chat import (
     ChatSession,
 )
 from . import decisions as decision_memory
+from . import sources
 from .confirmation import QUESTION_SOURCE_PENDING, ConfirmationError
 from .decisions import DecisionError
 from .history import HistoryError
@@ -23,6 +24,7 @@ from .revert import RevertError
 from .structured_memory import (
     COVERAGE_COMPLETE,
     DECISION_PENDING,
+    NON_CURRENT_TEMPORAL_SCOPES,
     OP_ADD,
     OP_PENDING,
     OP_REPLACE,
@@ -819,6 +821,14 @@ def format_memory_pending_changes(changes):
                 f"[長期保留の理由] AIの判断は {change['decision']} でしたが、"
                 f"自動では反映しませんでした: {change['hold_reason']}"
             )
+        non_current = NON_CURRENT_TEMPORAL_SCOPES.get(change.get("temporal_scope") or "")
+        if non_current:
+            # MVP21: 予定・一時的な状況・過去のことと判断された発言は、確認でも現在の値にしない
+            lines.append(
+                f"[長期保留] {change['id']} は{non_current}と判断されたため、/confirm では確定できません"
+                "（現在値は変更していません。現在のことになったら、あらためて述べてください。内容は /pending で確認できます）"
+            )
+            continue
         confirmable = bool(change["target_key"]) and change["target_value"] is not None
         if change["confirmation_question"] and confirmable:
             lines.append(
@@ -864,6 +874,21 @@ def memory_scope_lines(scope, source_problem=None):
     return lines
 
 
+def working_memory_scope_lines(session):
+    """起動時に示す、作業記憶の所属（MVP21）。プロジェクトを指定したセッションで使わなかった作業記憶の件数。"""
+    if session.unscoped_working_memory_path is None:
+        return []
+    if session.unscoped_working_memory_count is None:
+        return [f"  [警告] 所属の記録が無い作業記憶を読めませんでした（このセッションでは使いません）: {session.unscoped_working_memory_problem}"]
+    if session.unscoped_working_memory_count:
+        return [
+            f"  対象外: 所属の記録が無い作業記憶 {session.unscoped_working_memory_count} 項目"
+            "（プロジェクトを指定する前の作業記憶。どのプロジェクトのものか確かめられないため、このプロジェクトでは使いません。"
+            "必要なら、このセッションで改めて伝えてください）。"
+        ]
+    return []
+
+
 def main():
     # Windowsでパイプ/リダイレクト時にcp932へ落ちて日本語が化けるのを防ぐ。
     # utf-8-sigはPowerShellがパイプ入力の先頭に付けるBOMを取り除くため
@@ -897,6 +922,12 @@ def main():
     except DecisionError as e:
         print(f"[エラー] {e}")
         return 1
+    try:
+        # MVP21: 記録を作るメンバーの ID。専用の設定（環境変数 ACM_MEMBER_ID）だけから決め、Git のユーザー情報などから推測しない
+        member_id = sources.member_id_from_env(os.environ.get("ACM_MEMBER_ID"))
+    except sources.MemberIdError as e:
+        print(f"[エラー] {e}")
+        return 1
     llm = ClaudeCLI()
     # AI呼び出しごとの記録の保存先（プロンプトや応答の本文は記録しない）
     llm.call_log_path = Path(os.environ.get("ACM_AI_CALL_LOG_FILE") or DEFAULT_AI_CALL_LOG_FILE)
@@ -919,7 +950,7 @@ def main():
         return _main_session(
             llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
             memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
-            project, include_unknown,
+            project, include_unknown, member_id,
         )
     finally:
         writer_lock.release()
@@ -928,7 +959,7 @@ def main():
 def _main_session(
     llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
     memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
-    project, include_unknown,
+    project, include_unknown, member_id=None,
 ):
     """main の続き。書き込みのロックを持った状態で、記憶を読み込んで対話を始める。"""
     try:
@@ -946,6 +977,7 @@ def _main_session(
             decision_path,
             project,
             include_unknown_memories=include_unknown,
+            member_id=member_id,
         )
     except (MemoryStoreError, WorkingMemoryError, StructuredMemoryError) as e:
         print(f"[エラー] {e}")
@@ -972,7 +1004,10 @@ def _main_session(
     print(f"判断の記憶のプロジェクト: {project if project is not None else '未指定（ACM_PROJECT で指定できます）'}")
     if session.decision_problem:
         print(f"[警告] 判断の記憶を読み込めません。このセッションでは判断を記録しません: {session.decision_problem}")
+    print(f"メンバー: {member_id if member_id is not None else '未設定（ACM_MEMBER_ID で設定できます）'}")
     if count_items(session.working_memory):
         print(f"作業記憶を読み込みました（{count_items(session.working_memory)}項目）。")
+    for line in working_memory_scope_lines(session):
+        print(line)
     run(session)
     return 0

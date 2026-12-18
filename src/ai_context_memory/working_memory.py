@@ -4,10 +4,19 @@
 何を入れるか・何を消すかの判断はAIに任せ、ここではAIが提案した候補の検証と状態の書き換えだけを行う。
 現在状態（working_memory.json）とは別に、変更履歴を JSONL へ追記する。
 履歴は毎回は渡さず、AIが必要と判断したときだけ検索して、ヒットしたイベントをLLMへ渡す（検索は search.py）。
+
+プロジェクトごとの作業記憶（MVP21）：作業記憶は「いま進めている作業」の記憶なので、プロジェクトに属する。
+プロジェクトを指定したセッションは、指定された作業記憶のファイルの隣に、プロジェクトごとのファイルを作って使う
+（project_working_memory_paths）。プロジェクトごとのファイルには、どのプロジェクトのものかを "project" の項目で持たせ、
+読み込むときに確かめる。指定されたファイル自体（MVP20 までの作業記憶。どのプロジェクトのものかの記録が無い）は、
+プロジェクトを指定しないセッションだけが使う。既存のファイルの形式は変えない。
 """
 
+import hashlib
 import json
+import re
 from datetime import datetime
+from pathlib import Path
 
 from .memory import strip_code_fence
 from .search import normalize
@@ -30,6 +39,35 @@ class WorkingMemoryError(Exception):
     """作業記憶の抽出結果の解析・ファイルの読み書きの失敗。メッセージはそのままユーザーに表示できる。"""
 
 
+# プロジェクトごとのファイルで、どのプロジェクトのものかを持つ項目（MVP21）
+PROJECT_FIELD = "project"
+
+
+def project_file_key(project):
+    """プロジェクト名から、ファイル名に使う部分を作る。
+
+    読みやすさのための部分（英数字と - だけ、小文字、40 文字まで）と、名前そのもののハッシュをつなぐ。
+    ハッシュを付けるのは、大文字と小文字を区別しないファイルシステム（Windows）で Alpha と alpha が同じファイルに
+    ならないようにするため（プロジェクト名は利用者が決めたものをそのまま使い、別のプロジェクトとして扱う。判断 d009）。
+    """
+    readable = re.sub(r"[^a-z0-9]+", "-", project.casefold()).strip("-")[:40] or "project"
+    digest = hashlib.sha256(project.encode("utf-8")).hexdigest()[:10]
+    return f"{readable}.{digest}"
+
+
+def project_working_memory_paths(working_memory_path, history_path, project):
+    """プロジェクトの作業記憶と変更履歴のファイル。指定されたファイルと同じディレクトリに、名前に .project.<key> を足す。
+
+    例: working_memory.json → working_memory.project.alpha.8ed3f6ad1d.json
+    history_path が None なら、変更履歴は None のまま。
+    """
+    def derive(path):
+        path = Path(path)
+        return path.with_name(f"{path.stem}.project.{project_file_key(project)}{path.suffix}")
+
+    return derive(working_memory_path), (derive(history_path) if history_path else None)
+
+
 def empty_working_memory():
     return {field: [] for field in FIELDS}
 
@@ -38,8 +76,13 @@ def count_items(working_memory):
     return sum(len(items) for items in working_memory.values())
 
 
-def load_working_memory(path):
-    """保存済みの作業記憶を読み込む。ファイルが無い・空の場合は空の作業記憶を返す。"""
+def load_working_memory(path, project=None):
+    """保存済みの作業記憶を読み込む。ファイルが無い・空の場合は空の作業記憶を返す。
+
+    project を渡すと、プロジェクトごとのファイルとして読む（MVP21）：ファイルの "project" の項目が project と一致しなければ、
+    別のプロジェクトの作業記憶を読まないよう WorkingMemoryError にする。project が None なら、"project" の項目は許さない
+    （所属の記録が無い、MVP20 までの形式）。
+    """
     try:
         # utf-8-sigはエディタで保存し直したときに付くBOMを取り除くため
         with open(path, encoding="utf-8-sig") as f:
@@ -57,6 +100,13 @@ def load_working_memory(path):
         raise WorkingMemoryError(
             f"作業記憶ファイルがJSONとして読めません: {path} ({e.lineno} 行目: {e.msg})"
         ) from e
+    if project is not None and isinstance(data, dict):
+        if data.get(PROJECT_FIELD) != project:
+            raise WorkingMemoryError(
+                f"作業記憶ファイルのプロジェクトが一致しません: {path} "
+                f"（このセッションは {project!r}、ファイルは {data.get(PROJECT_FIELD)!r}）。別のプロジェクトの作業記憶は読みません"
+            )
+        data = {k: v for k, v in data.items() if k != PROJECT_FIELD}
     if not isinstance(data, dict) or not set(data) <= set(FIELDS):
         raise WorkingMemoryError(
             f"作業記憶ファイルの形式が不正です: {path} "
@@ -80,9 +130,11 @@ def load_working_memory(path):
     return working_memory
 
 
-def save_working_memory(path, working_memory):
-    """作業記憶全体をファイルへ書き出す。"""
-    text = json.dumps(working_memory, ensure_ascii=False, indent=2) + "\n"
+def save_working_memory(path, working_memory, project=None):
+    """作業記憶全体をファイルへ書き出す。project を渡すと、プロジェクトごとのファイルとして "project" の項目も書く（MVP21）。"""
+    data = {PROJECT_FIELD: project, **working_memory} if project is not None else working_memory
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    path = Path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
@@ -211,6 +263,7 @@ def append_working_memory_history(path, changes, now=None):
         json.dumps({"timestamp": timestamp, **change}, ensure_ascii=False) + "\n"
         for change in changes
     )
+    path = Path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:

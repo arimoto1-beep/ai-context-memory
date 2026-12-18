@@ -144,8 +144,12 @@ def test_python_eval_small_scales(tmp_path):
         assert not any(r["leaked"].get("memories") or r["leaked"].get("decisions") for r in s["input_leak"])
         # 長期状態はプロジェクトの区別の無い層で、別のプロジェクトのセッションにも渡る（MVP20 の残る制約として測る）
         assert any(r["leaked"].get("state") for r in s["input_leak"] if r["session_project"] == dataset.OTHER_PROJECT)
-        # 作業記憶も同じ（独立レビューで、実 AI の beta の回答に alpha の作業記憶が出ていた。未解決の課題として測り続ける）
-        assert any(r["leaked"].get("working_memory") for r in s["input_leak"] if r["session_project"] == dataset.OTHER_PROJECT)
+        # 作業記憶は MVP21 からプロジェクトごと：beta のセッションに alpha の作業記憶は渡らない
+        # （MVP20 までは渡り、実 AI の beta の回答の多くが alpha の作業記憶に触れていた）
+        assert not any(r["leaked"].get("working_memory") for r in s["input_leak"])
+        # alpha の質問（Q13「今回の作業の対象環境」）では、alpha の作業記憶が渡る
+        [q13] = [r for r in s["retrieval"] if r["question"] == "Q13" and r["kind"] == "literal"]
+        assert q13["needs_met"]
         # 範囲の種類ごとの検索の対象（独立レビュー I2）
         kinds = s["scope_kinds"]["sessions"]
         assert kinds["alpha"]["searched"] == ["alpha", "intake_shape_alpha", "shared(shared)"]

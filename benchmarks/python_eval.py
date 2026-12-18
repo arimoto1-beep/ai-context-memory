@@ -244,8 +244,11 @@ def input_leak_checks(folder):
     state = decision_memory.load_state(paths["decision_path"])
     for decision in state["decisions"].values():
         items += [("decisions", decision["project"], decision["statement"]), ("decisions", decision["project"], decision["evidence"])]
-    for name, layer in (("memory_history_path", "state"), ("working_memory_history_path", "working_memory")):
-        for line in paths[name].read_text(encoding="utf-8").splitlines():
+    history_files = [(paths["memory_history_path"], "state"), (paths["working_memory_history_path"], "working_memory")]
+    # 作業記憶のプロジェクトごとの変更履歴（MVP21）
+    history_files += [(path, "working_memory") for path in sorted(Path(folder).glob("working_memory_history.project.*.jsonl"))]
+    for path, layer in history_files:
+        for line in path.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 event = json.loads(line)
                 owner = project_of(event.get("utterance_id"))

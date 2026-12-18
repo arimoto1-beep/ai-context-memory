@@ -8,6 +8,7 @@ from ai_context_memory.decisions import load_state
 from ai_context_memory.history import append_history, load_history
 from ai_context_memory.memory import load_memories
 from ai_context_memory.structured_memory import load_memory_history, load_memory_pending
+from ai_context_memory.working_memory import project_working_memory_paths
 
 import pytest
 
@@ -275,7 +276,13 @@ def test_memories_of_a_turn_refer_to_the_saved_utterance(paths):
         {"text": "ユーザーの好きな果物は梨", "origin": "user", "evidence": "私の好きな果物は梨です。"}
     ]
     assert load_memory_history(paths["memory_history_path"])[0]["utterance_id"] == first
-    assert raw_lines(paths["working_memory_history_path"])[0]["utterance_id"] == first
+    # プロジェクトを指定したセッションの作業記憶は、プロジェクトごとのファイル（MVP21）
+    working_path, working_history_path = project_working_memory_paths(
+        paths["working_memory_path"], paths["working_memory_history_path"], "alpha"
+    )
+    assert raw_lines(working_history_path)[0]["utterance_id"] == first
+    assert raw_lines(working_history_path)[0]["project"] == "alpha"
+    assert not paths["working_memory_history_path"].exists() and not paths["working_memory_path"].exists()
     [pending] = load_memory_pending(paths["memory_pending_path"])
     assert pending["utterance_id"] == second
     [decision] = load_state(paths["decision_path"])["decisions"].values()
@@ -283,8 +290,8 @@ def test_memories_of_a_turn_refer_to_the_saved_utterance(paths):
     # 現在値・作業記憶の現在のファイルの形式は変えない（根拠は変更履歴からたどる）
     state = json.loads(paths["memory_state_path"].read_text(encoding="utf-8"))
     assert "utterance_id" not in state["items"][0]
-    working = json.loads(paths["working_memory_path"].read_text(encoding="utf-8"))
-    assert "utterance_id" not in working["scope"][0]
+    working = json.loads(working_path.read_text(encoding="utf-8"))
+    assert "utterance_id" not in working["scope"][0] and working["project"] == "alpha"
 
 
 def test_no_reference_when_the_utterance_was_not_saved(paths):

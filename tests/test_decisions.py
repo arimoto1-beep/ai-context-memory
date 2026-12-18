@@ -775,10 +775,15 @@ def test_declining_is_not_rejecting(paths):
 
 
 def ended_keep_with_stale_working_memory(paths):
-    paths["working_memory_path"].parent.mkdir(parents=True, exist_ok=True)
-    paths["working_memory_path"].write_text(
+    # プロジェクトを指定したセッションは、プロジェクトごとの作業記憶のファイルを使う（MVP21）
+    from ai_context_memory.working_memory import project_working_memory_paths
+
+    working_path, _ = project_working_memory_paths(paths["working_memory_path"], None, "alpha")
+    working_path.parent.mkdir(parents=True, exist_ok=True)
+    working_path.write_text(
         json.dumps(
-            {"mission": [], "scope": [], "acceptance_criteria": [{"text": "移行期間中は旧ファイルを残す", "evidence": KEEP}]},
+            {"project": "alpha", "mission": [], "scope": [],
+             "acceptance_criteria": [{"text": "移行期間中は旧ファイルを残す", "evidence": KEEP}]},
             ensure_ascii=False,
         ),
         encoding="utf-8",

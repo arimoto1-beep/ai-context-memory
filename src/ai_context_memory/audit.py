@@ -41,7 +41,8 @@ from .structured_memory import (
     load_memory_pending,
     load_memory_state,
 )
-from .working_memory import WorkingMemoryError, load_working_memory
+from .working_memory import PROJECT_FIELD as WORKING_PROJECT_FIELD
+from .working_memory import WorkingMemoryError, load_working_memory, project_file_key
 
 FILES = {
     "conversation": "conversation.jsonl",
@@ -421,13 +422,56 @@ class Auditor:
                     f"同じ内容の記憶が {len(numbers)} 行あります（{', '.join(map(str, numbers))} 行目）",
                 )
 
+    def _project_working_memory_sets(self):
+        """プロジェクトごとの作業記憶のファイル（MVP21。working_memory.project_working_memory_paths）を見つけ、
+        [(現在値の名前, 履歴の名前, プロジェクト名か None, ファイル名の key)] を返す。名前は self.paths に登録する。"""
+        found = {}
+        for base_name in ("working_memory", "working_memory_history"):
+            base = self.paths.get(base_name)
+            if base is None:
+                continue
+            base = Path(base)
+            prefix = f"{base.stem}.project."
+            if not base.parent.is_dir():
+                continue
+            for path in sorted(base.parent.iterdir()):
+                if path.name.startswith(prefix) and path.name.endswith(base.suffix) and len(path.name) > len(prefix) + len(base.suffix):
+                    key = path.name[len(prefix):len(path.name) - len(base.suffix)]
+                    name = f"{base_name}[{key}]"
+                    self.paths[name] = path
+                    found.setdefault(key, {})[base_name] = name
+        sets = []
+        for key, names in sorted(found.items()):
+            project = None
+            if "working_memory" in names:
+                try:
+                    data = json.loads(Path(self.paths[names["working_memory"]]).read_text(encoding="utf-8-sig") or "{}")
+                    project = data.get(WORKING_PROJECT_FIELD) if isinstance(data, dict) else None
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    project = None  # 読めないことは、下の読み込みで報告する
+                if isinstance(project, str) and project_file_key(project) != key:
+                    self.add("project", SEVERITY_ERROR, names["working_memory"],
+                             f"ファイル名のプロジェクト（{key}）と、ファイルの中のプロジェクト（{project!r}）が一致しません")
+            sets.append((names.get("working_memory"), names.get("working_memory_history"), project, key))
+        return sets
+
     def check_working_memory(self):
-        history = self._read_jsonl("working_memory_history")
-        current = self._load("working_memory", load_working_memory)
+        # MVP21: 所属の記録が無い作業記憶（指定されたファイル）と、プロジェクトごとの作業記憶を、同じ方法で点検する
+        self._check_working_memory_set("working_memory", "working_memory_history", load_working_memory)
+        for current_name, history_name, project, _key in self._project_working_memory_sets():
+            def loader(path, project=project):
+                if not isinstance(project, str):
+                    raise WorkingMemoryError(f"プロジェクトごとの作業記憶に、プロジェクトの項目がありません: {path}")
+                return load_working_memory(path, project=project)
+            self._check_working_memory_set(current_name, history_name, loader)
+
+    def _check_working_memory_set(self, current_name, history_name, loader):
+        history = self._read_jsonl(history_name) if history_name else None
+        current = self._load(current_name, loader) if current_name else None
         events = history.rows if history is not None and history.exists and not history.error else []
         for number, event in events:
             if event.get("operation") in ("add", "replace", "remove"):
-                self.check_link("working_memory_history", f"working_memory_history:{number}", event.get("utterance_id"),
+                self.check_link("working_memory_history", f"{history_name}:{number}", event.get("utterance_id"),
                                 [event.get("evidence")])
         if current is None:
             return
@@ -442,7 +486,7 @@ class Auditor:
                 seen.setdefault(sources.normalize_text(item["text"]), 0)
                 seen[sources.normalize_text(item["text"])] += 1
                 origin = latest.get((field_name, item["text"], item["evidence"]))
-                target = f"working_memory.{field_name}「{_short(item['text'], 30)}」"
+                target = f"{current_name}.{field_name}「{_short(item['text'], 30)}」"
                 if origin is None:
                     self._count_link("working_memory", "no_history_event")
                     self.add("source", SEVERITY_INFO, target, "この項目を追加した変更履歴のイベントがありません（根拠の発言をたどれません）")
@@ -450,7 +494,7 @@ class Auditor:
                 self.check_link("working_memory", target, origin[1].get("utterance_id"), [item["evidence"]])
             for text, count in seen.items():
                 if count > 1:
-                    self.add("duplicate", SEVERITY_WARNING, f"working_memory.{field_name}", f"同じ内容の項目が {count} 件あります（{_short(text, 30)}）")
+                    self.add("duplicate", SEVERITY_WARNING, f"{current_name}.{field_name}", f"同じ内容の項目が {count} 件あります（{_short(text, 30)}）")
 
     def check_structured(self):
         history = self._read_jsonl("memory_history")

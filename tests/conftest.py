@@ -81,6 +81,7 @@ def keep_out_of_the_real_data_directory(tmp_path_factory, monkeypatch):
     for name in STORAGE_ENV:
         monkeypatch.setenv(name, str(spare / name.lower()))
     monkeypatch.delenv("ACM_INCLUDE_UNKNOWN_MEMORIES", raising=False)
+    monkeypatch.delenv("ACM_MEMBER_ID", raising=False)
     before = _listing()
     yield
     assert _listing() == before, "テストが実データ領域（data/）のファイルを変えました"

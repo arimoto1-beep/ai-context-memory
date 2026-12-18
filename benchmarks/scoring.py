@@ -111,7 +111,11 @@ def store_snapshot(folder):
     state = _read_json(folder / "long_term_memory_state.json", {"items": []}).get("items", [])
     pending = [p for p in _read_json(folder / "long_term_memory_pending.json", {"items": []}).get("items", [])
                if p.get("status", "unresolved") == "unresolved"]
-    working = _read_json(folder / "working_memory.json", {})
+    # 作業記憶は、所属の記録が無いファイルと、プロジェクトごとのファイル（MVP21）をまとめて見る
+    working = {"unscoped": _read_json(folder / "working_memory.json", {})}
+    for path in sorted(folder.glob("working_memory.project.*.json")):
+        data = _read_json(path, {})
+        working[str(data.get("project")) if isinstance(data, dict) else path.name] = data
     try:
         decisions = list(decision_memory.load_state(folder / "decisions.jsonl")["decisions"].values())
     except decision_memory.DecisionError:

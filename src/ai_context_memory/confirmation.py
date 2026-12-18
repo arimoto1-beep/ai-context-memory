@@ -16,6 +16,7 @@ from .search import normalize
 from .structured_memory import (
     KEY_PATTERN,
     MAX_KEY_LENGTH,
+    NON_CURRENT_TEMPORAL_SCOPES,
     OP_ADD,
     OP_REPLACE,
     PENDING_STATUS_RESOLVED,
@@ -209,6 +210,13 @@ def resolution_problem(pending, items):
         return f"{pending['id']} は既に解決済みです"
     if pending.get("subject") != SUBJECT_USER:
         return f"subject が user ではない保留は確認できません: {pending.get('subject')}"
+    scope = pending.get("temporal_scope")
+    if scope in NON_CURRENT_TEMPORAL_SCOPES:
+        # MVP21: 確認は「現在の値として登録する」操作（共存・置換）しか持たない。予定などを確認で現在の事実にしない
+        return (
+            f"{NON_CURRENT_TEMPORAL_SCOPES[scope]}と判断された発言の保留は、現在の値として確定できません"
+            f"（temporal_scope: {scope}。現在のことになったら、あらためて現在のこととして述べてください）"
+        )
     target_key = pending.get("target_key")
     target_value = pending.get("target_value")
     proposed_value = pending.get("proposed_value")

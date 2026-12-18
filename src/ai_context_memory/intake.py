@@ -469,6 +469,9 @@ def conversation_entries(path):
                 "uttered_at": record.uttered_at,
                 "content": record.content,
             })
+            if record.speaker == sources.SPEAKER_USER and record.member_id:
+                # MVP21: 対話の CLI では、利用者の入力の発言者は、その記録を作ったメンバー（ACM_MEMBER_ID）。申告であり、本人の証明ではない
+                entries[-1]["speaker_id"] = record.member_id
     return entries, skipped
 
 
