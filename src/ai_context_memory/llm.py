@@ -33,6 +33,16 @@ SYSTEM_PROMPT = (
     "これは、最後の発言に関係しそうなものとして長期記憶から検索で取得した記憶です。"
     "過去の別の会話でのユーザー発言から抽出されたもので、現在の会話の履歴ではありません。"
     "各行は記憶の内容で、括弧内の evidence はその根拠となった過去のユーザー発言です。"
+    # MVP20: 従来の記憶は、このセッションのプロジェクトの範囲で検索する
+    "[retrieved memories] は、このセッションのプロジェクトで記録した記憶の中から検索したものです。"
+    "別のプロジェクトで記録した記憶は検索していません。"
+    "括弧内に scope: shared がある記憶は、全プロジェクト共通として記録されたものです。"
+    "括弧内に scope: unknown がある記憶は、プロジェクトを記録する前に保存されたもので、どのプロジェクトについての発言か確認できません"
+    "（利用者が検索の対象に含めると指定したときだけ渡します）。"
+    "scope: unknown の記憶を、このプロジェクトの方針・事実として断定しないでください。全プロジェクト共通の記憶としても扱わないでください。"
+    "[retrieval status] に memories not searched の行があるときは、プロジェクトを確かめられない記憶がその件数だけあり、"
+    "検索の対象にしていません。その件数の記憶に何が書かれているかは分かりません。"
+    "記憶が見つからなかったときに、記憶が存在しないと断定せず、確かめられない記憶が検索の対象外になっていることを伝えてください。"
     "現在の会話の中で発言された内容として扱わないでください"
     "（「先ほど言いました」「この会話の冒頭で」などと述べない）。"
     "取得した記憶は応答に必要な場合にだけ使ってください。"
@@ -203,7 +213,8 @@ SYSTEM_PROMPT = (
     "project の行のプロジェクトに属するものです。project が not set のときは、プロジェクトを指定せずに記録した判断だけです。"
     "別のプロジェクトの判断は含めていません。ほかのプロジェクトの判断を、このプロジェクトに当てはめないでください。"
     "別のプロジェクトについて尋ねられたら、このセッションで参照できるのは project の行のプロジェクトの記録だけだと伝えてください。"
-    "[retrieved memories] にはプロジェクトの区別が無く、別のプロジェクトについての発言が混ざっていることがあります。"
+    "[retrieved memories] は、このセッションのプロジェクト（project の行）と全プロジェクト共通の記憶だけを検索したものです"
+    "（利用者が指定したときだけ、プロジェクトを確認できない以前の記憶も scope: unknown として含めます）。"
     "このプロジェクトの方針は [project decisions] を根拠にし、[retrieved memories] と食い違うときは [project decisions] を優先してください。"
     "active decisions は現在有効な判断で、検索によらず渡しています。"
     "このプロジェクトの作業・設計・コードについて答えるときは、これを現在の方針として前提にしてください。"
@@ -763,6 +774,9 @@ def format_retrieval_status(status):
     if status.get("attributes") is not None:
         lines.append(f"attributes identified: {', '.join(status['attributes']) or 'none'}")
     lines += [_status_scope_line(scope, scope_status) for scope, scope_status in status["scopes"]]
+    if status.get("memories_not_searched"):
+        # プロジェクトを確かめられず、検索の対象にしなかった従来の記憶（件数だけ。記憶が無いことと区別する）
+        lines.append(f"memories not searched: {status['memories_not_searched']} (project could not be confirmed)")
     return "[retrieval status]\n" + "\n".join(lines) + "\n[/retrieval status]"
 
 
@@ -877,7 +891,10 @@ def format_prompt(
     if memories:
         # 検索で取得した記憶は会話履歴と混ざらないよう、別枠として会話の前に置く
         lines = "\n".join(
-            f"- {m['text']} (origin: {m['origin']}, evidence: {m['evidence']})" for m in memories
+            f"- {m['text']} (origin: {m['origin']}, evidence: {m['evidence']}"
+            # MVP20: このセッションのプロジェクト以外の範囲の記憶（共通・不明）だけ、範囲を示す
+            + (f", scope: {m['scope']})" if m.get("scope") else ")")
+            for m in memories
         )
         parts.insert(0, f"[retrieved memories]\n{lines}\n[/retrieved memories]")
     # ユーザーについての記憶は、現在値、保留、その変更履歴、従来の記憶の順に置く

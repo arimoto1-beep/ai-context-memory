@@ -1,4 +1,6 @@
 import io
+import os
+from pathlib import Path
 
 import pytest
 
@@ -136,6 +138,14 @@ def main_env(tmp_path, monkeypatch):
         "ACM_LONG_TERM_MEMORY_CONFIRMATIONS_FILE", str(tmp_path / "long_term_memory_confirmations.jsonl")
     )
     monkeypatch.setenv("ACM_LONG_TERM_MEMORY_REVERTS_FILE", str(tmp_path / "long_term_memory_reverts.jsonl"))
+    # 設定していない保存先が既定の data/（実データ領域）を指さないよう、残りの保存先と作業ディレクトリも一時領域にする
+    # （main() は起動時に、書き込むファイルのあるディレクトリへロックファイルを作る。MVP20）
+    monkeypatch.setenv("ACM_WORKING_MEMORY_HISTORY_FILE", str(tmp_path / "working_memory_history.jsonl"))
+    monkeypatch.setenv("ACM_DECISIONS_FILE", str(tmp_path / "decisions.jsonl"))
+    monkeypatch.setenv("ACM_AI_CALL_LOG_FILE", str(tmp_path / "ai_calls.jsonl"))
+    monkeypatch.delenv("ACM_PROJECT", raising=False)
+    monkeypatch.delenv("ACM_INCLUDE_UNKNOWN_MEMORIES", raising=False)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "ClaudeCLI", EchoLLM)
     monkeypatch.setattr(cli.sys, "stdin", FakeStdin("exit\n"))
     monkeypatch.setattr(cli.sys.stdout, "reconfigure", lambda **kwargs: None, raising=False)
@@ -190,3 +200,104 @@ def test_main_exits_with_error_on_broken_working_memory_file(main_env, capsys):
     out = capsys.readouterr().out
     assert "[エラー] 作業記憶ファイル" in out
     assert "チャットを開始します" not in out
+
+
+def test_main_reports_the_memory_search_scope(main_env, capsys, monkeypatch):
+    # MVP20: 従来の記憶は、このセッションのプロジェクトの範囲だけを検索する。対象外・不明の件数を起動時に示す
+    monkeypatch.setenv("ACM_DECISIONS_FILE", str(main_env.parent / "decisions.jsonl"))
+    monkeypatch.setenv("ACM_PROJECT", "alpha")
+    main_env.write_text(
+        '{"text": "a", "origin": "user", "evidence": "a", "project": "alpha"}\n'
+        '{"text": "b", "origin": "user", "evidence": "b", "project": "beta"}\n'
+        '{"text": "c", "origin": "user", "evidence": "c"}\n',
+        encoding="utf-8",
+    )
+
+    assert cli.main() == 0
+    out = capsys.readouterr().out
+    assert "長期記憶を読み込みました（3 件）" in out
+    assert "検索の対象 1 件。" in out
+    assert "対象外: 別のプロジェクト・未指定のセッションの記憶 1 件" in out
+    # プロジェクトの記録が無い以前の記憶は、プロジェクトを指定したセッションでは検索の対象にしない（全プロジェクト共通と扱わない）
+    assert "対象外: プロジェクトの記録が無い以前の記憶 1 件" in out and "ACM_INCLUDE_UNKNOWN_MEMORIES=1" in out
+
+
+def test_main_includes_unknown_memories_only_when_asked(main_env, capsys, monkeypatch):
+    monkeypatch.setenv("ACM_PROJECT", "alpha")
+    monkeypatch.setenv("ACM_INCLUDE_UNKNOWN_MEMORIES", "1")
+    main_env.write_text('{"text": "c", "origin": "user", "evidence": "c"}\n', encoding="utf-8")
+
+    assert cli.main() == 0
+    out = capsys.readouterr().out
+    assert "検索の対象 1 件。" in out and "1 件を、指定により検索の対象に含めています" in out
+
+
+def test_main_warns_about_memories_whose_source_cannot_be_read(main_env, capsys, monkeypatch):
+    # 会話原文が無いと、発言 ID だけの記憶（MVP19）のプロジェクトを確かめられない。対象外にし、記憶が無いとは言わない
+    monkeypatch.setenv("ACM_PROJECT", "beta")
+    main_env.write_text('{"text": "c", "origin": "user", "evidence": "c", "utterance_id": "s.0001"}\n', encoding="utf-8")
+
+    assert cli.main() == 0
+    out = capsys.readouterr().out
+    assert "[警告] 対象外: 出典を確かめられない記憶 1 件（会話原文を読めません" in out and "記憶が無いのではありません" in out
+
+
+def test_second_chat_on_the_same_files_does_not_start(main_env, capsys):
+    # S1: 同じ記憶のファイルへ書き込む対話を同時に2つ起動させない（同時に書くと会話原文の行が黙って失われる）
+    from ai_context_memory.locking import WriterLock
+
+    with WriterLock([main_env]):
+        assert cli.main() == 1
+        out = capsys.readouterr().out
+        assert "別の対話" in out and "起動しません" in out and "チャットを開始します" not in out
+    # ロックは終了時に外れ、次の起動はできる（ロックファイルは残ってよい）
+    assert cli.main() == 0
+    assert cli.main() == 0
+    assert "チャットを開始します" in capsys.readouterr().out
+
+
+def test_main_creates_nothing_outside_the_configured_directories(main_env, tmp_path):
+    assert cli.main() == 0
+    assert not (tmp_path / "data").exists()
+    assert (tmp_path / ".acm-writer.lock").exists()
+
+
+# --- テストの安全策（tests/conftest.py）の確認 ---
+
+
+def test_every_storage_setting_of_main_is_redirected_by_the_test_safety_net():
+    # cli.main が読む保存先の環境変数（*_FILE）が、すべて conftest の一覧にある。
+    # 保存先を足して一覧に入れ忘れると、その保存先だけが既定の data/（実データ領域）を指す
+    import inspect
+    import re
+
+    from conftest import STORAGE_ENV
+
+    names = set(re.findall(r'os\.environ\.get\("(ACM_[A-Z_]+_FILE)"\)', inspect.getsource(cli.main)))
+    assert len(names) == 11
+    assert names == set(STORAGE_ENV)
+
+
+def test_storage_settings_point_outside_the_real_data_directory_by_default(tmp_path):
+    # 保存先を自分で設定しないテストでも、すべての保存先が一時領域にある（分離）。ロックファイルの場所も同じ
+    from conftest import REPO_DATA, STORAGE_ENV
+
+    from ai_context_memory.locking import writer_lock_files
+
+    paths = [Path(os.environ[name]) for name in STORAGE_ENV]
+    for path in [*paths, *writer_lock_files(paths)]:
+        assert REPO_DATA.resolve() not in path.resolve().parents
+
+
+def test_writing_into_the_real_data_directory_is_refused_during_tests():
+    # 防止：テストのプロセスは、実データ領域の下に書き込み用のファイルを開けない・ディレクトリを作れない
+    from conftest import REPO_DATA
+
+    target = REPO_DATA / "written-by-a-test.tmp"
+    with pytest.raises(PermissionError):
+        open(target, "w", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        open(target, "a+b")
+    with pytest.raises(PermissionError):
+        (REPO_DATA / "made-by-a-test").mkdir()
+    assert not target.exists() and not (REPO_DATA / "made-by-a-test").exists()

@@ -16,6 +16,7 @@ from . import decisions as decision_memory
 from .confirmation import QUESTION_SOURCE_PENDING, ConfirmationError
 from .decisions import DecisionError
 from .history import HistoryError
+from .locking import LockBusy, WriterLock
 from .llm import ClaudeCLI, LLMError
 from .memory import MemoryStoreError
 from .revert import RevertError
@@ -835,6 +836,34 @@ def format_memory_pending_changes(changes):
     return lines
 
 
+def memory_scope_lines(scope, source_problem=None):
+    """起動時に示す、従来の記憶の検索の範囲（MVP20）。検索の対象にしなかった記憶があれば、理由ごとの件数を示す。
+
+    scope は ChatSession.visible_memories の件数。全部が検索の対象なら何も示さない。
+    """
+    project = scope["project"]
+    excluded = scope["other_projects"] + scope["excluded_unknown"] + scope["unverified"] + scope["invalid"]
+    if not excluded and not (project is not None and scope["unknown"]):
+        return []
+    lines = [f"  検索の対象 {scope['searched']} 件。"]
+    if scope["other_projects"]:
+        lines.append(f"  対象外: 別のプロジェクト・未指定のセッションの記憶 {scope['other_projects']} 件。")
+    if scope["excluded_unknown"]:
+        lines.append(
+            f"  対象外: プロジェクトの記録が無い以前の記憶 {scope['excluded_unknown']} 件"
+            "（どのプロジェクトの記憶か確かめられません。全プロジェクト共通としては扱いません。"
+            "含めるには ACM_INCLUDE_UNKNOWN_MEMORIES=1 を指定してください）。"
+        )
+    if scope["unverified"]:
+        reason = f"会話原文を読めません: {source_problem}" if source_problem else "会話原文に出典の発言を確かめられません"
+        lines.append(f"  [警告] 対象外: 出典を確かめられない記憶 {scope['unverified']} 件（{reason}）。記憶が無いのではありません。")
+    if scope["invalid"]:
+        lines.append(f"  [警告] 対象外: プロジェクトの項目が不正な記憶 {scope['invalid']} 件（acm-audit で確認してください）。")
+    if project is not None and scope["unknown"]:
+        lines.append(f"  プロジェクトの記録が無い以前の記憶 {scope['unknown']} 件を、指定により検索の対象に含めています（不明と示します）。")
+    return lines
+
+
 def main():
     # Windowsでパイプ/リダイレクト時にcp932へ落ちて日本語が化けるのを防ぐ。
     # utf-8-sigはPowerShellがパイプ入力の先頭に付けるBOMを取り除くため
@@ -871,6 +900,37 @@ def main():
     llm = ClaudeCLI()
     # AI呼び出しごとの記録の保存先（プロンプトや応答の本文は記録しない）
     llm.call_log_path = Path(os.environ.get("ACM_AI_CALL_LOG_FILE") or DEFAULT_AI_CALL_LOG_FILE)
+    # プロジェクトの記録が無い従来の記憶（MVP18 までの記憶）を、プロジェクトを指定したセッションでも検索するか（利用者の明示）
+    include_unknown = (os.environ.get("ACM_INCLUDE_UNKNOWN_MEMORIES") or "").strip() == "1"
+    # 同じファイルへ書き込む対話を、同時に2つ起動させない（判断 d007。同時に書くと、会話原文の行が黙って失われる）。
+    # 起動時の復旧（確認・取り消しの片付け、判断のログの末尾の退避）もファイルを書くので、読み込みより前に取る
+    writer_lock = WriterLock([
+        history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
+        memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
+        llm.call_log_path,
+    ])
+    try:
+        writer_lock.acquire()
+    except LockBusy as e:
+        print("[エラー] 同じ記憶のファイルを使う別の対話（またはほかの書き込みのコマンド）が動いているため、起動しません。")
+        print(f"  同時に書き込むと記録が失われるためです。もう一方を終了してから起動してください（{e}）")
+        return 1
+    try:
+        return _main_session(
+            llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
+            memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
+            project, include_unknown,
+        )
+    finally:
+        writer_lock.release()
+
+
+def _main_session(
+    llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
+    memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
+    project, include_unknown,
+):
+    """main の続き。書き込みのロックを持った状態で、記憶を読み込んで対話を始める。"""
     try:
         session = ChatSession(
             llm,
@@ -885,12 +945,16 @@ def main():
             memory_reverts_path,
             decision_path,
             project,
+            include_unknown_memories=include_unknown,
         )
     except (MemoryStoreError, WorkingMemoryError, StructuredMemoryError) as e:
         print(f"[エラー] {e}")
         return 1
     if session.memories:
         print(f"長期記憶を読み込みました（{len(session.memories)} 件）。")
+        _, scope = session.visible_memories()
+        for line in memory_scope_lines(scope, session.memory_source_problem):
+            print(line)
     if session.memory_state:
         print(f"長期状態を読み込みました（{len(session.memory_state)}項目）。")
     if session.memory_pending:

@@ -16,6 +16,7 @@ dev = ["pytest"]
 ai-context-memory = "ai_context_memory.cli:main"
 acm-context = "ai_context_memory.context_cli:main"
 acm-audit = "ai_context_memory.audit:main"
+acm-intake = "ai_context_memory.intake:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -610,7 +610,7 @@ def extraction_view(items, user_text, store_problem=None, selected=(), queried=(
     return view
 
 
-def apply_candidates(items, candidates, user_text, timestamp, new_key_hold=None, write_hold=None):
+def apply_candidates(items, candidates, user_text, timestamp, new_key_hold=None, write_hold=None, replace_hold=None):
     """AIの判断を検証して現在値へ反映し、(新しい現在値, 変更のリスト, 警告メッセージ) を返す。
 
     元の items は書き換えない。AIの判断（decision）ごとに、ここで許された状態遷移だけを実行する。
@@ -624,6 +624,9 @@ def apply_candidates(items, candidates, user_text, timestamp, new_key_hold=None,
       （抽出AIが既存の属性の一覧をすべては見ていないとき、同じ意味の属性を別の key で確定させないため）
     - write_hold（理由の文字列）があれば、置き換えも新しい key の追加も行わず保留にする
       （保存されている現在値を確かめられないとき、items で上書きしないため）
+    MVP20:
+    - replace_hold（現在値の項目を受け取り、理由の文字列か None を返す関数）があれば、ほかの条件を満たした置き換えについて
+      呼び、理由が返れば置き換えずに保留にする（別のプロジェクトのセッションで登録した値を、確認なしに置き換えないため）
     変更は operation が add / replace のものが現在値の変更で、履歴に残すイベントと同じ形
     （operation / subject / key / value / evidence と、replace のときだけ old_value）。
     operation が pending のものは保留の提案で、現在値も履歴も変えない。timestamp は変更した項目の updated_at になる。
@@ -670,6 +673,8 @@ def apply_candidates(items, candidates, user_text, timestamp, new_key_hold=None,
             hold_reason = replace_hold_reason(candidate, target, user_text)
             if hold_reason is None and write_hold:
                 hold_reason = f"保存されている長期状態を確かめられないため、自動では置き換えません（{write_hold}）"
+            if hold_reason is None and replace_hold:
+                hold_reason = replace_hold(target)
             if hold_reason:
                 changes.append(_held(candidate, target_key, target, hold_reason))
                 continue

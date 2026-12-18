@@ -19,6 +19,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from .scoring import (
     STAGE_ERROR,
     STAGE_OK,
     answer_note,
+    other_project_mentions,
     answer_passes,
     groups_satisfied,
     registration_checks,
@@ -66,13 +68,27 @@ def gold_store_dir(out, scale, version):
     return Path(out) / "stores" / (f"gold-s{scale}" if version == 1 else f"gold-v{version}-s{scale}")
 
 
-def plan(out, name, kind, store=None, scale=None, reps=1, from_plan=None, questions=None, dataset_version=None):
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def plan(out, name, kind, store=None, scale=None, reps=1, from_plan=None, questions=None, dataset_version=None, model=None,
+         effort=None):
     """計画を作る。dataset_version は正解ストアの版（既定は現在の版）。
+
+    model は必須（claude --model に渡す値）。評価は、Claude Code の既定のモデルに任せない：既定のモデルは利用者の設定で
+    変わり、気づかないまま別のモデルの結果を比べてしまう（MVP20 の再評価で実際に起きた）。比べる条件どうしは同じ値にする。
+    別名（opus など）は指す先が変わるので、版まで決まる名前（claude-opus-5-5 など）を渡すこと。
+    effort は任意（claude --effort に渡す値）。指定しなければ claude CLI の既定で、実際の値は記録できない（「未指定」と記録する）。
 
     現在のコードで作れるのは現在の版の正解ストアだけ。古い版で同じ条件を再実行するときは、保存した正解ストア
     （例：評価の結果の stores/gold-v2-s1000）を out/stores/ に複製してから、その版を指定する。
     """
     out = Path(out)
+    if not model or not str(model).strip():
+        raise SystemExit("--model を指定してください（評価では、比べる対象のモデルを明示して固定します。例: --model claude-opus-5-5）")
+    if effort is not None and effort not in EFFORTS:
+        raise SystemExit(f"--effort は {' / '.join(EFFORTS)} のどれかです")
+    model = str(model).strip()
     version = dataset_version or dataset.DATASET_VERSION
     if store == "gold" and version != dataset.DATASET_VERSION and not gold_store_dir(out, scale, version).exists():
         raise SystemExit(
@@ -117,9 +133,11 @@ def plan(out, name, kind, store=None, scale=None, reps=1, from_plan=None, questi
         raise SystemExit("--store gold か e2e を指定してください")
     for order, trial in enumerate(trials):
         trial["plan"] = name
+        trial["model"] = model
+        trial["effort"] = effort  # None は「未指定（claude CLI の既定）」
         trial["order"] = order  # run はこの順に実行する（ファイル名の順ではなく、質問と反復を交互にした順）
         (plan_dir / f"{trial['id']}.json").write_text(json.dumps(trial, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"計画 {name}: {len(trials)} 試行")
+    print(f"計画 {name}: {len(trials)} 試行（モデル {model}、effort {effort or '未指定'}）")
 
 
 # --- 実行 ---
@@ -144,16 +162,7 @@ def run(out, workers=3, plan_name=None):
     if present:
         # 製品の ClaudeCLI は子プロセスに渡さないが、評価ではそもそも設定された状態で始めない
         raise SystemExit(f"API キーの環境変数 {present} が設定されています。外してから実行してください（サブスクリプションで実行するため）")
-    # 実行の条件を記録する（同じ条件での再実行・比較のため）。試行の meta.json にも同じ版を書く
     os.environ["ACM_EVAL_CLAUDE_VERSION"] = claude_version() or ""
-    runs = out / "runs"
-    runs.mkdir(parents=True, exist_ok=True)
-    started = datetime.now().astimezone()
-    (runs / f"{started.strftime('%Y%m%dT%H%M%S')}.json").write_text(json.dumps({
-        "started_at": started.isoformat(timespec="seconds"), "code": code_version(), "plan": plan_name, "workers": workers,
-        "claude_version": os.environ["ACM_EVAL_CLAUDE_VERSION"] or None, "python": sys.version.split()[0],
-        "dataset_version": dataset.DATASET_VERSION,
-    }, ensure_ascii=False, indent=1), encoding="utf-8")
     specs = []
     for path in sorted((out / "plans").glob("*/*.json")):
         spec = json.loads(path.read_text(encoding="utf-8"))
@@ -166,6 +175,28 @@ def run(out, workers=3, plan_name=None):
             if not reg_meta.exists():
                 continue  # 登録の試行がまだ。次の run で実行する
         specs.append(spec)
+    unfixed = sorted({spec["plan"] for spec in specs if not spec.get("model")})
+    if unfixed:
+        # モデルを決めていない計画（MVP20 より前の形）は実行しない。既定のモデルに任せた結果を、ほかの結果と比べないため
+        raise SystemExit(f"計画 {unfixed} はモデルを指定していません。plan --model で作り直してください")
+    # 実行の条件を記録する（同じ条件での再実行・比較のため）。試行の meta.json にも、モデル・effort・版を書く
+    conditions = {}
+    for spec in specs:
+        entry = conditions.setdefault(spec["plan"], {"model": spec["model"], "effort": spec.get("effort"), "trials": 0})
+        entry["trials"] += 1
+    runs = out / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    started = datetime.now().astimezone()
+    (runs / f"{started.strftime('%Y%m%dT%H%M%S')}.json").write_text(json.dumps({
+        "started_at": started.isoformat(timespec="seconds"), "code": code_version(), "plan": plan_name, "workers": workers,
+        "claude_version": os.environ["ACM_EVAL_CLAUDE_VERSION"] or None, "python": sys.version.split()[0],
+        "platform": platform.platform(), "dataset_version": dataset.DATASET_VERSION,
+        # 計画ごとの、要求するモデルと effort（effort の None は未指定＝claude CLI の既定。実際の値は分からない）
+        "plans": conditions,
+        # 評価は計画のモデルを使い、この環境変数は使わない（設定されていたことだけを記録する）
+        "acm_model_env_ignored": os.environ.get("ACM_MODEL") or None,
+        "api_key_env_present": False,
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
     # 条件（計画）をまたいで交互に実行する（時間による変化が特定の条件に偏らないため）
     specs.sort(key=lambda s: (s.get("order", 0), s["plan"]))
     print(f"実行する試行: {len(specs)}（並列 {workers}）", flush=True)
@@ -211,7 +242,8 @@ def launch(out, spec):
 class Recorder:
     """llm.subprocess.run を包み、claude の入出力を解析より前に保存する。"""
 
-    def __init__(self, folder, real_run):
+    def __init__(self, folder, real_run, effort=None):
+        self.effort = effort  # 指定されたら、claude の引数に --effort を足す（製品の ClaudeCLI は effort を指定しない）
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.real_run = real_run
@@ -220,6 +252,8 @@ class Recorder:
     def __call__(self, command, **kwargs):
         self.count += 1
         number = self.count
+        if self.effort and "--effort" not in command:
+            command = [*command, "--effort", self.effort]
         # 実行ファイルは名前だけを記録する（フルパスには利用者のホームディレクトリ名が入るため）
         shown = [Path(command[0]).name, *command[1:]] if command else []
         record = {"n": number, "started_at": now(), "command": [c if len(c) < 200 else f"<{len(c)} chars>" for c in shown],
@@ -250,10 +284,15 @@ def worker(trial_dir):
     trial_dir = Path(trial_dir)
     spec = json.loads((trial_dir / "spec.json").read_text(encoding="utf-8"))
     meta = {"id": spec["id"], "started_at": now(), "code": code_version(),
-            "claude_version": os.environ.get("ACM_EVAL_CLAUDE_VERSION") or None, "status": "error"}
-    recorder = Recorder(trial_dir / "calls", subprocess.run)
+            "claude_version": os.environ.get("ACM_EVAL_CLAUDE_VERSION") or None, "python": sys.version.split()[0],
+            "platform": platform.platform(), "model_requested": spec.get("model"), "effort_requested": spec.get("effort"),
+            "status": "error"}
+    if not spec.get("model"):
+        raise SystemExit("試行にモデルの指定がありません（plan --model で作った計画だけを実行します）")
+    recorder = Recorder(trial_dir / "calls", subprocess.run, effort=spec.get("effort"))
     llm.subprocess.run = recorder
-    model = llm.ClaudeCLI(call_log_path=trial_dir / "ai_calls.jsonl")
+    # モデルは計画の値を渡す（環境変数 ACM_MODEL や Claude Code の既定のモデルに任せない）
+    model = llm.ClaudeCLI(model=spec["model"], call_log_path=trial_dir / "ai_calls.jsonl")
     started = time.perf_counter()
     try:
         store = trial_dir / "store"
@@ -353,6 +392,10 @@ def analyze(out):
             "cost_usd": round(sum(costs), 4),
             "models": sorted(models),
             "errors": sum(1 for c in calls if c.get("status") != "ok"),
+            # 実行の条件。要求したモデル（計画）と、claude が報告したモデル（models）は別に記録する
+            "model_requested": spec.get("model"), "effort_requested": spec.get("effort"),
+            "claude_version": meta.get("claude_version"),
+            "model_reported_matches": model_matches(spec.get("model"), models) if calls else None,
         }
         if spec["kind"] == "register":
             row = {"id": spec["id"], "plan": spec["plan"], "status": meta["status"], **usage}
@@ -380,6 +423,10 @@ def analyze(out):
             row["answer_pass"] = answer_passes(question, answer)
             row["stage"] = stage_of(question, context, answer, registered)
             row["answer_note"] = answer_note(question, answer)
+            if question.get("other_project_terms"):
+                # 補助の指標（合否は変えない）：別のプロジェクトの語が、回答 AI への入力・回答に入ったか
+                row["context_other_project"] = other_project_mentions(question, context)
+                row["answer_other_project"] = other_project_mentions(question, answer)
             retrieval = json.loads((trial_dir / "retrieval.json").read_text(encoding="utf-8"))
             row["queries"] = [q for queries, count in retrieval["search_log"] for q in queries]
         else:
@@ -390,6 +437,28 @@ def analyze(out):
                                                   ensure_ascii=False, indent=1), encoding="utf-8")
     print(format_summary(summary))
     return summary
+
+
+def model_matches(requested, reported):
+    """要求したモデルが、claude の報告したモデルの中にあるか。要求が無い（古い計画）・報告が無いときは None。
+
+    claude は、要求したモデルのほかに、補助の小さいモデルも報告することがある。別名（opus など）で要求したときは
+    報告の名前と一致しないので False になる（版まで決まる名前で要求すること）。
+    """
+    if not requested or not reported:
+        return None
+    return any(requested == name or name.startswith(requested) for name in reported)
+
+
+def _conditions(rows):
+    """試行の行から、実行の条件の要約（要求したモデル・effort・claude の版・報告されたモデル・食い違いの数）を作る。"""
+    return {
+        "model_requested": sorted({r.get("model_requested") or "未指定（既定のモデル）" for r in rows}),
+        "effort_requested": sorted({r.get("effort_requested") or "未指定" for r in rows}),
+        "claude_versions": sorted({r.get("claude_version") or "不明" for r in rows}),
+        "models_reported": sorted({m for r in rows for m in r.get("models", [])}),
+        "model_mismatch": sum(1 for r in rows if r.get("model_reported_matches") is False),
+    }
 
 
 def _question(qid):
@@ -421,6 +490,11 @@ def summarize(question_rows, register_rows):
             "rate": round(ok / n, 3), "ci95": wilson(ok, n), "stages": stages,
             "answer_pass_any": sum(1 for r in rows if r.get("answer_pass")),
             "answer_notes": _count(r.get("answer_note") for r in rows if r.get("answer_note")),
+            **({
+                "context_other_project": sum(1 for r in rows if r.get("context_other_project")),
+                "answer_other_project": sum(1 for r in rows if r.get("answer_other_project")),
+                "ok_without_other_project": sum(1 for r in rows if r["stage"] == STAGE_OK and not r.get("answer_other_project")),
+            } if _question(qid).get("other_project_terms") else {}),
             "calls_per_trial": round(sum(r["calls"] for r in rows) / n, 2),
             "input_tokens_per_trial": round(sum(r["input_tokens"] for r in rows) / n),
             "ai_s_per_trial": round(sum(r["ai_ms"] for r in rows) / n / 1000, 1),
@@ -442,7 +516,8 @@ def summarize(question_rows, register_rows):
         c["cost_usd"] += row["cost_usd"]
         c["models"].update(row["models"])
     conditions = [
-        {"plan": k[0], "store": k[1], "scale": k[2], **{**v, "models": sorted(v["models"]), "cost_usd": round(v["cost_usd"], 3),
+        {"plan": k[0], "store": k[1], "scale": k[2],
+         **_conditions([r for r in question_rows if (r["plan"], r["store"], str(r.get("scale"))) == k]), **{**v, "models": sorted(v["models"]), "cost_usd": round(v["cost_usd"], 3),
                                                          "ci95": wilson(v["ok"], v["n"]),
                                                          "ci95_valid": wilson(v["ok_valid"], v["n_valid"])}}
         for k, v in sorted(per_condition.items())
@@ -461,11 +536,28 @@ def summarize(question_rows, register_rows):
             for name, value in row["checks"].items():
                 r["checks"].setdefault(name, 0)
                 r["checks"][name] += bool(value)
+    for name, r in register.items():
+        r.update(_conditions([row for row in register_rows if row["plan"] == name]))
     return {"per_question": per_question, "per_condition": conditions, "register": register}
 
 
+def _condition_text(c):
+    text = (f"モデル {'・'.join(c['model_requested'])} / effort {'・'.join(c['effort_requested'])} / "
+            f"claude {'・'.join(c['claude_versions'])} / 報告されたモデル {c['models_reported']}")
+    if len(c["model_requested"]) > 1 or len(c["effort_requested"]) > 1 or len(c["claude_versions"]) > 1:
+        text += " ［注意］1つの条件に、複数のモデル・effort・版が混ざっています"
+    if c["model_mismatch"]:
+        text += f" ［注意］要求したモデルが報告に無い試行 {c['model_mismatch']} 件"
+    return text
+
+
 def format_summary(summary):
-    lines = ["== 条件ごと（合格 / 試行、段階の内訳、AI 呼び出し）"]
+    lines = ["== 実行の条件（比べる条件どうしで、モデル・effort・claude の版が同じかを確かめること）"]
+    for c in summary["per_condition"]:
+        lines.append(f"{c['plan']}: {_condition_text(c)}")
+    for name, r in summary["register"].items():
+        lines.append(f"{name}: {_condition_text(r)}")
+    lines.append("== 条件ごと（合格 / 試行、段階の内訳、AI 呼び出し）")
     for c in summary["per_condition"]:
         lines.append(
             f"{c['plan']} {c['store']} s{c['scale']}: {c['ok']}/{c['n']} {c['ci95']}（採点無効の質問を除く {c['ok_valid']}/{c['n_valid']} "
@@ -476,6 +568,9 @@ def format_summary(summary):
     for q in summary["per_question"]:
         notes = f" 回答の内訳={q['answer_notes']}" if q.get("answer_notes") else ""
         notes += "（採点無効）" if q.get("invalid") else ""
+        if "context_other_project" in q:
+            notes += (f" 別プロジェクトの語: 入力 {q['context_other_project']}/{q['n']}・回答 {q['answer_other_project']}/{q['n']}"
+                      f"・合格かつ回答に無い {q['ok_without_other_project']}/{q['n']}")
         lines.append(f"{q['plan']} {q['store']} s{q['scale']} {q['question']} {q['category']}: {q['ok']}/{q['n']} {q['stages']} "
                      f"in/試行={q['input_tokens_per_trial']} {q['ai_s_per_trial']}s{notes}")
     lines.append("== 登録")
@@ -500,6 +595,9 @@ def main(argv=None):
     p.add_argument("--from-plan")
     p.add_argument("--questions", nargs="*")
     p.add_argument("--dataset-version", type=int, help="正解ストアの版（既定は現在の版。古い版は保存したストアを複製して使う）")
+    p.add_argument("--model", required=True,
+                   help="回答・抽出に使うモデル（必須。claude --model に渡す。版まで決まる名前で。例: claude-opus-5-5）")
+    p.add_argument("--effort", choices=EFFORTS, help="claude --effort に渡す値（指定しなければ claude CLI の既定。「未指定」と記録する）")
     r = sub.add_parser("run")
     r.add_argument("--out", required=True)
     r.add_argument("--workers", type=int, default=3)
@@ -511,7 +609,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "plan":
         plan(args.out, args.name, args.kind, args.store, args.scale, args.reps, args.from_plan, args.questions,
-             args.dataset_version)
+             args.dataset_version, args.model, args.effort)
     elif args.command == "run":
         run(args.out, args.workers, args.plan)
     elif args.command == "worker":

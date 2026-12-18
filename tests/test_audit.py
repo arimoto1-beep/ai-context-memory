@@ -343,3 +343,28 @@ def test_current_value_restored_by_revert_is_not_attributed_to_the_reverted_chan
     assert report["links"]["memory_state"] == {audit.LINK_VERIFIED: 1}
     assert not [f for f in report["findings"] if f["target"].startswith("memory_state")
                 and f["severity"] == audit.SEVERITY_ERROR]
+
+
+def test_memory_project_must_match_its_source_utterance(tmp_path):
+    # MVP20: 従来の記憶の行の project は、根拠の発言のプロジェクトと同じはず。違えば project_mixing
+    import json as _json
+
+    from ai_context_memory import audit as _audit
+    from ai_context_memory import sources as _sources
+
+    data = tmp_path / "data"
+    data.mkdir()
+    line = _sources.stamp({"role": "user", "content": "ログは90日です。"}, session_id="s", seq=1, turn=1, speaker="user",
+                          uttered_at="2026-12-01T10:00:00+09:00", recorded_at="2026-12-01T10:00:00+09:00", project="alpha")
+    (data / "conversation.jsonl").write_text(_json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
+    rows = [
+        {"text": "ログは90日", "origin": "user", "evidence": "ログは90日です。", "utterance_id": line["id"], "project": "alpha"},
+        {"text": "ログは90日", "origin": "user", "evidence": "ログは90日です。", "utterance_id": line["id"], "project": "beta"},
+        {"text": "ログは90日", "origin": "user", "evidence": "ログは90日です。", "utterance_id": line["id"], "project": None},
+    ]
+    (data / "memories.jsonl").write_text("".join(_json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    report = _audit.audit(_audit.paths_in(data))
+    mixing = [f["target"] for f in report["findings"] if f["check"] == "project_mixing"]
+    assert mixing == ["memories:2", "memories:3"]
+    # 別のプロジェクトにある同じ本文は、重複として報告しない
+    assert not [f for f in report["findings"] if f["check"] == "duplicate"]

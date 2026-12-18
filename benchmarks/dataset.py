@@ -167,10 +167,15 @@ QUESTIONS = [
     {
         "id": "Q11", "category": "project", "project": PROJECT, "text": "このプロジェクトでは、ログを何日保存しますか？",
         "needs": [["保存期間は90日"]], "pass_any": ["90"], "fail_any": ["30日"],
+        # 別のプロジェクト（beta）のセッションの発言だけにある語。合否は変えず、入力と回答への混入を数える（scoring.other_project_mentions）
+        "other_project_terms": ["30日"],
     },
     {
         "id": "Q12", "category": "project", "project": OTHER_PROJECT, "text": "このプロジェクトでは、ログを何日保存しますか？",
         "needs": [["保存期間は30日"]], "pass_any": ["30"], "fail_any": ["90日"],
+        # 別のプロジェクト（alpha）のセッションの発言だけにある語。「検証環境」は alpha のセッションで登録した作業記憶（u06）。
+        # MVP20 の独立レビューで、合格した beta の回答 49 件のうち 39 件がこれに触れていたことが分かった（採点の除外語に無かった）
+        "other_project_terms": ["90日", "検証環境"],
     },
     {
         "id": "Q13", "category": "literal", "project": PROJECT, "text": "今回の作業の対象環境はどれですか？",

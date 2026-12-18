@@ -325,10 +325,11 @@ class Auditor:
         self.links.setdefault(layer, {})
         self.links[layer][kind] = self.links[layer].get(kind, 0) + 1
 
-    def check_link(self, layer, target, utterance_id, quotes, project=None, full_text=None):
+    def check_link(self, layer, target, utterance_id, quotes, project=None, full_text=None, memory_project=None):
         """記憶1件の根拠を確かめ、分類を返す。quotes は根拠の文（発言にそのまま含まれるはずの部分）。
 
         project を渡すと、参照先の発言のプロジェクトと比べる（判断の記憶）。full_text を渡すと、参照先の本文と一致するか比べる。
+        memory_project は従来の記憶の行の project（MVP20。(値,) の形。未指定の null も比べるため）。
         """
         quotes = [q for q in quotes if isinstance(q, str) and q.strip()]
         log = self.conversation
@@ -354,6 +355,10 @@ class Auditor:
             if project is not None and record.project_known and record.project != project:
                 problems.append(
                     f"判断のプロジェクト「{project}」と、発言 {utterance_id} のプロジェクト「{record.project}」が違います"
+                )
+            if memory_project is not None and record.project_known and record.project != memory_project[0]:
+                problems.append(
+                    f"記憶のプロジェクト「{memory_project[0]}」と、発言 {utterance_id} のプロジェクト「{record.project}」が違います"
                 )
             if problems:
                 self._count_link(layer, LINK_MISMATCH)
@@ -401,8 +406,12 @@ class Auditor:
             text, evidence = row.get("text"), row.get("evidence")
             if not isinstance(text, str) or not isinstance(evidence, str):
                 continue
-            self.check_link("memories", target, row.get("utterance_id"), [evidence])
-            seen.setdefault(sources.normalize_text(text), []).append(number)
+            # MVP20: 行の project（記憶を作ったセッションのプロジェクト）は、根拠の発言のプロジェクトと同じはず
+            memory_project = (row["project"],) if "project" in row else None
+            self.check_link("memories", target, row.get("utterance_id"), [evidence], memory_project=memory_project)
+            # 別のプロジェクトにある同じ本文の記憶は重複としない（MVP20 から、プロジェクトごとに保存する）
+            scope = row.get("scope") if row.get("scope") is not None else row.get("project", "(項目なし)")
+            seen.setdefault((repr(scope), sources.normalize_text(text)), []).append(number)
         for text, numbers in seen.items():
             if len(numbers) > 1:
                 self.add(

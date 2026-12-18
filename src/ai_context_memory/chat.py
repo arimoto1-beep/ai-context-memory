@@ -48,8 +48,16 @@ from .memory import (
     MemoryStoreError,
     append_memories,
     load_memories,
+    SCOPE_GLOBAL,
+    SCOPE_INVALID,
+    SCOPE_UNKNOWN,
+    SCOPE_UNVERIFIED,
+    memory_scope,
+    own_scope,
     parse_candidates,
     rejection_reason,
+    scope_label,
+    scope_visible,
 )
 from .revert import (
     RevertError,
@@ -157,6 +165,12 @@ class Retrieval:
     status: dict = None  # 回答AIへ渡す検索の状態（llm.format_retrieval_status）。検索を始めていなければ None
     # MVP16: 回答AIへ渡す現在のプロジェクトの判断（ChatSession.decision_context）。判断の記憶を使わないセッションでは None
     decisions: dict = None
+    # MVP20: 従来の記憶の検索の範囲（件数）。{"project", "searched", "other_projects", "unknown", "shared",
+    # "excluded_unknown", "unverified", "invalid"}。
+    # other_projects は、別のプロジェクト（未指定のセッションのものを含む）の記憶で、検索の対象にしなかった件数。
+    # unknown は検索の対象にした「不明」の記憶、excluded_unknown は対象にしなかった「不明」の記憶、
+    # unverified は出典を確かめられない記憶、invalid は範囲の項目が不正な記憶（どちらも対象にしない）
+    memory_scope: dict = None
 
 
 @dataclass
@@ -223,6 +237,7 @@ class ChatSession:
         memory_reverts_path=None,
         decision_path=None,
         project=None,
+        include_unknown_memories=False,
     ):
         """history_path へは会話原文を追記するだけで、読み戻さない。
 
@@ -241,6 +256,11 @@ class ChatSession:
         decision_path を渡すと、判断の記憶（MVP16）を使う。project は、判断を記録・参照するプロジェクトの名前で、
         呼び出し側（CLI では環境変数 ACM_PROJECT）が決める。None はプロジェクト未指定で、未指定の判断だけを扱う。
         判断の記憶を読み込めなくても起動は止めず、そのセッションでは判断を書き込まない（decision_problem）。
+        include_unknown_memories が真なら、プロジェクトを指定したセッションでも、プロジェクトの記録が無い従来の記憶
+        （MVP18 までの記憶）を検索の対象にする（利用者が明示したときだけ。CLI では環境変数 ACM_INCLUDE_UNKNOWN_MEMORIES）。
+
+        このクラスはファイルの排他を取らない。同じファイルへ書き込む ChatSession を複数のプロセスで同時に使わないこと
+        （対話の CLI は起動時に locking.WriterLock を取る。判断 d007）。
         """
         self.llm = llm
         self.history_path = history_path
@@ -249,7 +269,15 @@ class ChatSession:
         self.working_memory_history_path = working_memory_history_path
         # 今回の起動からの会話だけ。再起動前の会話はここへ戻さない
         self.messages = []
-        self.memories = load_memories(memory_path) if memory_path else []
+        self.project = project
+        self.include_unknown_memories = include_unknown_memories
+        # 出典（会話原文）を読めず、utterance_id だけの記憶のプロジェクトを確かめられなかった理由（読めたら None）
+        self.memory_source_problem = None
+        # 従来の記憶（3項目）と、それぞれのプロジェクトの範囲（MVP20。memory.memory_scope）。検索は範囲で絞る
+        self.memories = []
+        self.memory_scopes = []
+        if memory_path:
+            self._load_memories(memory_path, history_path)
         self.working_memory = (
             load_working_memory(working_memory_path)
             if working_memory_path
@@ -282,7 +310,6 @@ class ChatSession:
         # このターンで会話原文へ保存できた利用者の発言の ID。記憶の根拠として記録する（保存できていなければ None）
         self.current_utterance_id = None
         self.decision_path = decision_path
-        self.project = project
         self.decision_problem = None  # 判断の記憶を読み込めなかった理由（読み込めたら None）
         self.decision_write_blocked = None  # 判断の記憶の追記が途中で失敗し、取り除けなかったときの理由
         self.prepared_decision = None  # 判断の確認・取り消しの内容を決め、出力の成功を待っている
@@ -308,6 +335,49 @@ class ChatSession:
             self._recover_confirmations()
         if self._revert_ready():
             self._recover_reverts()
+
+    def _load_memories(self, memory_path, history_path):
+        """従来の記憶を読み込み、それぞれのプロジェクトの範囲を決める（MVP20）。
+
+        project も scope も無く utterance_id だけがある記憶（MVP19 の記憶）は、会話原文のその発言のプロジェクトを使う。
+        会話原文を読めなければ、その記憶の範囲は「出典を確かめられない」にし、検索の対象にしない
+        （推測しない。確かめられない記憶を、全プロジェクト共通のように渡さない。件数は利用者と回答 AI へ示す）。
+        """
+        records = load_memories(memory_path, with_source=True)
+        index = None
+        if any("project" not in r and r.get("scope") is None and r.get("utterance_id") for r in records):
+            if not history_path:
+                self.memory_source_problem = "会話原文の保存先が設定されていません"
+            else:
+                log = sources.read_conversation(history_path)
+                if log.readable:
+                    index = log.by_id()
+                else:
+                    self.memory_source_problem = log.error or "会話原文のファイルがありません"
+        self.memories = [{"text": r["text"], "origin": r["origin"], "evidence": r["evidence"]} for r in records]
+        self.memory_scopes = [memory_scope(r, index) for r in records]
+
+    def visible_memories(self):
+        """検索の対象にする従来の記憶（このセッションのプロジェクト・全プロジェクト共通・不明）と、範囲の件数。
+
+        自分のプロジェクト以外の記憶には、回答 AI へ示す範囲の印（scope）を付けた複製を返す（MVP20）。
+        """
+        visible = []
+        counts = {"project": self.project, "searched": 0, "other_projects": 0, "unknown": 0, "shared": 0,
+                  "excluded_unknown": 0, "unverified": 0, "invalid": 0}
+        excluded = {SCOPE_UNKNOWN: "excluded_unknown", SCOPE_UNVERIFIED: "unverified", SCOPE_INVALID: "invalid"}
+        for memory, scope in zip(self.memories, self.memory_scopes):
+            if not scope_visible(scope, self.project, self.include_unknown_memories):
+                counts[excluded.get(scope[0], "other_projects")] += 1
+                continue
+            label = scope_label(scope, self.project)
+            if scope[0] == SCOPE_UNKNOWN:
+                counts["unknown"] += 1
+            elif scope[0] == SCOPE_GLOBAL:
+                counts["shared"] += 1
+            visible.append({**memory, "scope": label} if label else memory)
+        counts["searched"] = len(visible)
+        return visible, counts
 
     def begin_turn(self):
         """入力1つの処理を始める。ターンの番号を進め、AI呼び出しの記録に付けられるようにする。"""
@@ -1202,6 +1272,7 @@ class ChatSession:
                 result.warnings.append(str(e))
         # 解決済みの保留は回答AIへ渡さない（解決の結果は現在値と変更履歴にある）
         pending_items = self.unresolved_pending()
+        memories, result.memory_scope = self.visible_memories()
         catalog = attribute_catalog(self.memory_state, pending_items)
         provided = len(catalog) <= MAX_CATALOG_ATTRIBUTES
         result.attribute_list = {
@@ -1217,8 +1288,9 @@ class ChatSession:
             "memory_events_loaded": memory_events_loaded,
             "memory_events": memory_events,
             "pending_items": pending_items,
+            "visible_memories": memories,
         }
-        has_long_term = bool(self.memories or self.memory_state or pending_items or self._has_decisions())
+        has_long_term = bool(memories or self.memory_state or pending_items or self._has_decisions())
         if not has_long_term and not events and not memory_events:
             # 検索できるものが無い（読めなかったものは unavailable として伝える）
             result.status = self._retrieval_status(result, "skipped", facts)
@@ -1275,7 +1347,7 @@ class ChatSession:
             if not queries or not has_long_term:
                 # 長期記憶は不要という判断か、使用済みの検索語しか出てこなかったか、検索する長期記憶が無い
                 break
-            found = search_memories(self.memories, queries)
+            found = search_memories(memories, queries)
             found_state = search_memory_state(self.memory_state, queries)
             found_pending = search_memory_pending(pending_items, queries)
             auto = self._non_current_attributes(queries, pending_items, memory_events)
@@ -1288,7 +1360,7 @@ class ChatSession:
                 for attribute in pending_attributes(pending)
             }
             result.search_log.append((queries, len(found) + len(found_state)))
-            facts["memories_total"] = len(matching_records(self.memories, queries, MEMORY_SEARCH_KEYS))
+            facts["memories_total"] = len(matching_records(memories, queries, MEMORY_SEARCH_KEYS))
             # 属性を選んだ、または変更履歴だけに一致した（R4）ときも、検索語を変えて探し直す必要はない
             if found or found_state or found_pending or chosen or auto:
                 result.memories.extend(found)
@@ -1443,7 +1515,7 @@ class ChatSession:
             scopes.append(("history", status))
         if self.memory_path:
             scopes.append(("memories", scope_status(
-                self.memories, True, bool(result.search_log), len(result.memories),
+                facts["visible_memories"], True, bool(result.search_log), len(result.memories),
                 omitted=facts.get("memories_total", 0) - len(result.memories),
             )))
         if self.working_memory_history_path:
@@ -1452,6 +1524,11 @@ class ChatSession:
                 omitted=facts.get("working_memory_history_total", 0) - len(result.history_events),
             )))
         status = {"search": search, "scopes": scopes}
+        scope_counts = result.memory_scope or {}
+        unconfirmed = sum(scope_counts.get(k, 0) for k in ("excluded_unknown", "unverified", "invalid"))
+        if self.memory_path and unconfirmed:
+            # プロジェクトを確かめられず検索の対象にしなかった記憶の件数（記憶が無いことと区別する。判断 d005）
+            status["memories_not_searched"] = unconfirmed
         attribute_list = result.attribute_list
         if self.memory_state_path and attribute_list and attribute_list["total"]:
             status["attribute_list"] = {
@@ -1569,7 +1646,9 @@ class ChatSession:
 
         accepted = []
         warnings = []
-        known = {m["text"] for m in self.memories}
+        # 同じ本文の記憶は、同じプロジェクトの範囲にあるときだけ重複とする（別のプロジェクトの同じ本文で保存を止めない。MVP20）
+        own = own_scope(self.project)
+        known = {m["text"] for m, scope in zip(self.memories, self.memory_scopes) if scope == own}
         for candidate in candidates:
             reason = rejection_reason(candidate, user_text)
             if reason:
@@ -1586,11 +1665,15 @@ class ChatSession:
 
         if accepted:
             try:
-                # 根拠にした発言の ID はファイルの行にだけ付ける（読み込み load_memories は従来の3項目だけを返す。MVP19）
-                append_memories(self.memory_path, [self._with_utterance(m) for m in accepted])
+                # 根拠にした発言の ID（MVP19）と、記憶を作ったセッションのプロジェクト（MVP20。未指定は null）は、
+                # ファイルの行にだけ付ける（読み込み load_memories は従来の3項目だけを返す）
+                append_memories(
+                    self.memory_path, [{**self._with_utterance(m), "project": self.project} for m in accepted]
+                )
             except MemoryStoreError as e:
                 return [], warnings + [str(e)]
             self.memories.extend(accepted)
+            self.memory_scopes.extend([own] * len(accepted))
         return accepted, warnings
 
     def update_working_memory(self, user_text):
@@ -1899,6 +1982,69 @@ class ChatSession:
             return "保存されている長期状態が、このセッションの外で変更されています"
         return None
 
+    def _cross_project_hold(self):
+        """長期状態の現在値を、このセッションの発言で自動で置き換えてよいかを確かめる関数を返す（MVP20。暫定の安全策）。
+
+        長期状態にはプロジェクトの欄が無い。現在値を登録したセッションのプロジェクトは、その値を作った変更履歴のイベントの
+        発言 ID（MVP19）から、会話原文のその発言に記録されたプロジェクトでたどる。返す関数は、現在値の項目を受け取り、
+        置き換えてよければ None、保留にするなら理由を返す:
+        - 登録したセッションのプロジェクトが、このセッションと同じ（未指定どうしを含む）：置き換えてよい
+        - 違う：保留（別のプロジェクトのセッションで登録した値を、確認なしに置き換えない）
+        - たどれない（MVP18 までの値・変更履歴や会話原文を読めないなど）：プロジェクトを指定したセッションでは保留。
+          未指定のセッションでは置き換えてよい（プロジェクトを使わない既存の利用者の動作を変えないため。
+          MVP18 までにプロジェクトを指定して登録した値は、未指定のセッションから置き換えられる：残る限界）
+        保留は /confirm で利用者が確認すれば確定できる。値を推測で分類はしない。
+        """
+        cache = {}
+
+        def sources_of():
+            if "data" not in cache:
+                events, index = None, None
+                try:
+                    events = self._history()
+                except StructuredMemoryError:
+                    pass
+                if self.history_path:
+                    log = sources.read_conversation(self.history_path)
+                    if log.readable:
+                        index = log.by_id()
+                cache["data"] = (events, index)
+            return cache["data"]
+
+        def origin(item):
+            """現在値を登録したセッションの範囲（memory.own_scope の形）。たどれなければ None。"""
+            events, index = sources_of()
+            if events is None or index is None:
+                return None
+            made = [
+                e for e in events
+                if e.get("subject") == item["subject"] and e.get("key") == item["key"] and e.get("value") == item["value"]
+                and e.get("operation") in (OP_ADD, OP_REPLACE)
+            ]
+            if not made or not made[-1].get("utterance_id"):
+                return None
+            found = index.get(made[-1]["utterance_id"]) or []
+            if len(found) != 1 or not found[0].project_known:
+                return None
+            return own_scope(found[0].project)
+
+        def hold(item):
+            registered = origin(item)
+            if registered == own_scope(self.project):
+                return None
+            if registered is None:
+                if self.project is None:
+                    return None
+                return (
+                    "この値を登録したセッションのプロジェクトを確かめられないため、"
+                    f"プロジェクト「{self.project}」のセッションからは自動では置き換えません"
+                )
+            where = f"プロジェクト「{registered[1]}」" if registered[1] is not None else "プロジェクト未指定"
+            here = f"プロジェクト「{self.project}」" if self.project is not None else "プロジェクト未指定"
+            return f"この値は{where}のセッションで登録されたため、{here}のセッションからは自動では置き換えません"
+
+        return hold
+
     def update_memory_state(self, user_text, retrieval=None):
         """ユーザー発話と既存の値の関係をLLMに判断させ、検証して反映し、(変更のリスト, 警告メッセージ) を返す。
 
@@ -1948,6 +2094,7 @@ class ChatSession:
             timestamp,
             new_key_hold=view["coverage_reason"] if view["key_coverage"] != COVERAGE_COMPLETE else None,
             write_hold=view["coverage_reason"] if view["key_coverage"] == COVERAGE_UNAVAILABLE else None,
+            replace_hold=self._cross_project_hold(),
         )
         warnings += rejected
         changes = [c for c in results if c["operation"] in (OP_ADD, OP_REPLACE)]

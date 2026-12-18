@@ -62,6 +62,15 @@ def answer_note(question, answer):
     return ANSWER_NOTE_EXCLUDED_ONLY
 
 
+def other_project_mentions(question, text):
+    """別のプロジェクトのセッションの発言だけにある語（question の other_project_terms）のうち、text に含まれるもの。
+
+    合否（answer_passes）は変えない補助の指標。採点の除外語（fail_any）は従来の記憶の値だけを見ていて、
+    別のプロジェクトの作業記憶などが回答 AI の入力・回答に入っても合格になるため、別に数える（MVP20 の独立レビュー）。
+    """
+    return [term for term in question.get("other_project_terms", []) if term in (text or "")]
+
+
 def stage_of(question, context_text, answer, registered=True):
     """1回の質問の結果を、失敗した段階で分類する。"""
     if not registered:
