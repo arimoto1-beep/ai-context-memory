@@ -140,6 +140,7 @@ def storage_env(folder, **overrides):
     env.pop("ACM_PROJECT", None)
     for name, file_name in STORAGE.items():
         env[name] = str(folder / file_name)
+    env["ACM_EVENTS_DIR"] = str(folder / "events")  # MVP22: 一次記憶のイベントの保存先
     env.update({name: str(path) for name, path in overrides.items()})
     env["PYTHONIOENCODING"] = "utf-8"
     return env

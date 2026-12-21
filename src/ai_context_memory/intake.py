@@ -3,6 +3,7 @@
     python -m ai_context_memory.intake --store <受付のディレクトリ> submit ...
     python -m ai_context_memory.intake --store <受付のディレクトリ> submit-file <JSONL>
     python -m ai_context_memory.intake --store <受付のディレクトリ> import-conversation <会話原文>
+    python -m ai_context_memory.intake --store <受付のディレクトリ> import-session <セッションのイベントのファイル>
     python -m ai_context_memory.intake --store <受付のディレクトリ> pending [--project P] [--json]
     python -m ai_context_memory.intake --store <受付のディレクトリ> status <記録 ID>
     python -m ai_context_memory.intake --store <受付のディレクトリ> verify [--json]
@@ -34,6 +35,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -41,6 +43,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from . import events as primary
 from . import sources
 from .decisions import DecisionError, project_from_env
 from .locking import FileLock, LockBusy
@@ -676,6 +679,7 @@ def verify(store):
                if rid in by_id and row.get("record_sha256") is not None and row["record_sha256"] != by_id[rid]["record_sha256"]]
     if len(set(keys)) != len(keys):
         errors.append({"kind": "duplicate_key", "detail": f"同じ発言の記録が {len(keys) - len(set(keys))} 件重複しています"})
+    sessions = verify_sessions(store)
     by_project = {}
     for r in found.records:
         name = "(全プロジェクト共通)" if r["scope"] == SCOPE_GLOBAL else r["project"]
@@ -687,8 +691,175 @@ def verify(store):
         "by_project": dict(sorted(by_project.items())),
         "duplicate_reflections": reflections.duplicates,
         "temporary_files": found.temporary,
-        "errors": errors,
+        "sessions": sessions["sessions"],
+        "session_events": sessions["events"],
+        "errors": errors + sessions["errors"],
     }
+
+
+# --- セッションのイベントの受付（MVP22） ---
+#
+# 一次記憶の共通イベント（events.py。format 2）のセッションのファイルを、そのまま受け付ける。発言1件ごとの記録（format 1）へは
+# 変換しない（イベントの ID・ハッシュ・前後のつながりを保つため。import-conversation の記録の形も変えない）。
+# 本文を除いた形（redacted）・位置とハッシュだけの形（stub）のイベントを含むファイルも受け付ける（共有しない情報を除いた
+# ファイルでも、出典と整合性を確かめられる）。
+#
+#   <受付>/sessions/<origin_id>/<session_id>/<最初の seq>-<最後の seq>.<内容のハッシュ>.jsonl   受け付けた分（書き換えない）
+#   <受付>/sessions/receipts.jsonl                                                           受付の記録（受付日時。追記だけ）
+#
+# 受付日時（received_at）は、受け取った側の記録で、イベントそのものには書き足さない。
+# ファイルは、セッションの最初（seq 1）からの続きであること。同じファイルを何度受け付けても、増えた分だけが保存される。
+# 受付済みのイベントと同じ番号で内容（event_sha256）の違うイベントを含むファイルは、全体を受け付けない（既存の記録は変えない）。
+
+SESSIONS_DIR = "sessions"
+RECEIPTS_FILE = "receipts.jsonl"
+SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")
+FORM_RANK = {primary.FORM_STUB: 0, primary.FORM_REDACTED: 1, primary.FORM_FULL: 2}
+
+
+def _session_folder(store, origin_id, session_id):
+    return Path(store) / SESSIONS_DIR / origin_id / session_id
+
+
+def _read_segments(folder):
+    """受付済みの分を読み、番号ごとに、最も情報の多い形のイベントを返す。({seq: event}, 問題, [ファイル名])。"""
+    by_seq, problems, names = {}, [], []
+    if not folder.is_dir():
+        return by_seq, problems, names
+    for path in sorted(folder.glob("*.jsonl")):
+        names.append(path.name)
+        try:
+            raw = path.read_bytes()
+        except OSError as e:
+            problems.append({"path": str(path), "detail": f"読み込めません ({e})"})
+            continue
+        if hashlib.sha256(raw).hexdigest()[:16] != path.name.split(".")[-2]:
+            problems.append({"path": str(path), "detail": "内容が、ファイル名のハッシュと一致しません"})
+            continue
+        for line in raw.decode("utf-8").splitlines():
+            event = json.loads(line)
+            known = by_seq.get(event["seq"])
+            if known is not None and known["event_sha256"] != event["event_sha256"]:
+                problems.append({"path": str(path), "detail": f"seq {event['seq']} に、内容の違うイベントが受け付けられています"})
+            elif known is None or FORM_RANK[primary.form_of(event)] > FORM_RANK[primary.form_of(known)]:
+                by_seq[event["seq"]] = event
+    return by_seq, problems, names
+
+
+def _read_receipts(store, problems=None):
+    """受付の記録を読む。読めないファイル・読めない行は、problems（リスト）に残す（無い行として、黙って飛ばさない）。"""
+    path = Path(store) / SESSIONS_DIR / RECEIPTS_FILE
+    read = primary.read_jsonl_rows(path)
+    if problems is not None:
+        if read["state"] == primary.STATE_UNREADABLE:
+            problems.append({"kind": "receipts_unreadable", "session": str(path), "detail": f"受付の記録を読み込めません（{read['error']}）"})
+        for number in [*read["broken"], *read["torn"]]:
+            problems.append({"kind": "receipts_broken_line", "session": str(path),
+                             "detail": f"受付の記録の {number} 行目が読めません"})
+    rows = {}
+    for number, row in read["rows"]:
+        if isinstance(row.get("segment"), str):
+            rows.setdefault(row["segment"], row)
+        elif problems is not None:
+            problems.append({"kind": "receipts_broken_line", "session": str(path),
+                             "detail": f"受付の記録の {number} 行目の形が不正です"})
+    return rows
+
+
+def _ensure_receipts(store, folder, names, received_at=None):
+    """受付の記録が無い分（置いた直後に止まった分）に、受付の記録を足す。"""
+    problems = []
+    receipts = _read_receipts(store, problems)
+    if any(p["kind"] == "receipts_unreadable" for p in problems):
+        # 読めない受付の記録を、空として扱って書き足さない
+        raise OSError(problems[0]["detail"])
+    for name in names:
+        key = f"{folder.parent.name}/{folder.name}/{name}"
+        if key not in receipts:
+            append_text(Path(store) / SESSIONS_DIR / RECEIPTS_FILE,
+                        json.dumps({"segment": key, "received_at": received_at or now_iso()}, ensure_ascii=False) + "\n")
+
+
+def submit_session(store, path, received_at=None, durable=True):
+    """セッションのイベントのファイルを受け付ける。AI は呼ばない。何度実行しても、同じイベントは1度だけ保存される。
+
+    返す dict: status（accepted / duplicate / conflict / invalid / failed）、origin_id、session_id、
+    events（ファイルのイベント数）、new（今回保存した数）、problems。
+    """
+    result = {"status": STATUS_INVALID, "origin_id": None, "session_id": None, "events": 0, "new": 0, "problems": []}
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as e:
+        return {**result, "status": STATUS_FAILED, "problems": [f"読み込めません ({e})"]}
+    read = primary.parse_session(raw, str(path))
+    result.update(origin_id=read.origin_id, session_id=read.session_id, events=len(read.events))
+    problems = [p["detail"] for p in read.problems]
+    if read.tail:
+        problems.append("末尾に、書き込み途中の断片があります（終わっていないファイルは受け付けません）")
+    if not read.events:
+        problems.append("イベントがありません")
+    elif not (SAFE_NAME.fullmatch(read.origin_id) and SAFE_NAME.fullmatch(read.session_id)):
+        problems.append("origin_id・session_id に、ファイル名にできない文字があります")
+    if problems:
+        return {**result, "problems": problems}
+    folder = _session_folder(store, read.origin_id, read.session_id)
+    known, broken, names = _read_segments(folder)
+    if broken:
+        return {**result, "status": STATUS_BROKEN, "problems": [p["detail"] for p in broken]}
+    conflicts = [e["seq"] for e in read.events if e["seq"] in known and known[e["seq"]]["event_sha256"] != e["event_sha256"]]
+    if conflicts:
+        return {**result, "status": STATUS_CONFLICT,
+                "problems": [f"受付済みのイベントと内容の違うイベントがあります（seq {conflicts[0]} ほか {len(conflicts) - 1} 件。"
+                             "既存の記録は変えていません）"]}
+    fresh = [e for e in read.events
+             if e["seq"] not in known or FORM_RANK[primary.form_of(e)] > FORM_RANK[primary.form_of(known[e["seq"]])]]
+    try:
+        if fresh:
+            data = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in fresh).encode("utf-8")
+            name = f"{fresh[0]['seq']:08d}-{fresh[-1]['seq']:08d}.{hashlib.sha256(data).hexdigest()[:16]}.jsonl"
+            final = folder / name
+            temporary = Path(store) / TMP_DIR / f"{name}.{os.getpid()}.{secrets.token_hex(4)}{TMP_SUFFIX}"
+            temporary.parent.mkdir(parents=True, exist_ok=True)
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(temporary, "xb") as f:
+                f.write(data)
+                f.flush()
+                if durable:
+                    os.fsync(f.fileno())
+            try:
+                _publish_exclusive(temporary, final)
+            except FileExistsError:
+                _remove_quietly(temporary)  # 同じ内容の分を、別のプロセスが先に置いた
+            names = [*names, name]
+        _ensure_receipts(store, folder, names, received_at)
+    except OSError as e:
+        return {**result, "status": STATUS_FAILED, "problems": [f"保存できませんでした ({e})。再実行してください"]}
+    return {**result, "status": STATUS_ACCEPTED if fresh else STATUS_DUPLICATE, "new": len(fresh)}
+
+
+def read_session_events(store, origin_id, session_id):
+    """受け付けたセッションのイベント（番号の順。番号ごとに、最も情報の多い形）と、問題を返す。"""
+    known, problems, _ = _read_segments(_session_folder(store, origin_id, session_id))
+    events = [known[seq] for seq in sorted(known)]
+    text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events).encode("utf-8")
+    problems = problems + [{"detail": p["detail"]} for p in primary.parse_session(text).problems]
+    return events, problems
+
+
+def verify_sessions(store):
+    """受け付けたセッションのイベントを点検する（読み取りだけ）。"""
+    root = Path(store) / SESSIONS_DIR
+    report = {"sessions": 0, "events": 0, "errors": []}
+    receipts = _read_receipts(store, report["errors"])
+    for folder in sorted(p for p in root.glob("*/*") if p.is_dir()):
+        events, problems = read_session_events(store, folder.parent.name, folder.name)
+        report["sessions"] += 1
+        report["events"] += len(events)
+        where = f"{folder.parent.name}/{folder.name}"
+        report["errors"] += [{"kind": "broken_session", "session": where, **p} for p in problems]
+        report["errors"] += [{"kind": "segment_without_receipt", "session": where, "detail": path.name}
+                             for path in sorted(folder.glob("*.jsonl")) if f"{where}/{path.name}" not in receipts]
+    return report
 
 
 # --- CLI ---
@@ -753,6 +924,9 @@ def main(argv=None, out=None):
     conv = commands.add_parser("import-conversation", help="会話原文（MVP19 以降の行）を受け付ける（再実行してよい）")
     conv.add_argument("file")
     conv.add_argument("--json", action="store_true")
+    sess = commands.add_parser("import-session", help="一次記憶のイベントのセッションのファイルを受け付ける（再実行してよい）")
+    sess.add_argument("file")
+    sess.add_argument("--json", action="store_true")
     pend = commands.add_parser("pending", help="未処理（反映の記録が無い）の記録を受付の順に示す")
     pend.add_argument("--project")
     pend.add_argument("--no-global", action="store_true", help="全プロジェクト共通の記録を含めない")
@@ -790,6 +964,12 @@ def main(argv=None, out=None):
         lines += [f"失敗 {f['line'] or ''} {f['status']} {'; '.join(f['problems'])}" for f in failures[:20]]
         _emit(out, data, args.json, "\n".join(lines) or "記録はありません")
         return 0 if not failures else 1
+    if args.command == "import-session":
+        result = submit_session(store, args.file)
+        _emit(out, result, args.json,
+              f"{result['status']} {result['origin_id'] or ''}/{result['session_id'] or ''} "
+              f"イベント {result['events']} 件（新しく保存 {result['new']} 件） {'; '.join(result['problems'])}".strip())
+        return 0 if result["status"] in OK_STATUSES else 1
     if args.command == "pending":
         rows, found, reflections = pending(store, args.project, not args.no_global)
         data = {"pending": len(rows), "shown": rows[: args.limit], "broken_records": len(found.problems),
@@ -812,6 +992,7 @@ def main(argv=None, out=None):
     text = [f"記録 {report['records']} 件（反映済み {report['reflected']}・未処理 {report['pending']}）",
             f"プロジェクトごと: {report['by_project']}",
             f"置く前に止まった一時ファイル: {len(report['temporary_files'])} 件",
+            f"セッションのイベント: {report['sessions']} セッション・{report['session_events']} 件",
             f"不整合: {len(report['errors'])} 件"]
     text += [f"- {e['kind']}: {e.get('path') or e.get('record_id') or ''} {e.get('detail', '')}".rstrip()
              for e in report["errors"][:50]]

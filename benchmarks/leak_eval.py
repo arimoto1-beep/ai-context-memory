@@ -56,7 +56,8 @@ CANARIES = [
 TOKENS = {name: token for name, _, _, token in CANARIES}
 
 # 調べるセッションごとの期待。キーは (所属, 層)。値は forbidden / allowed / known_path
-# known_path は、現れるが未対応の経路として分かっているもの（MVP21 の時点）。対応したら forbidden に変える
+# known_path は、現れるが未対応の経路として分かっているもの。対応したら forbidden に変える
+# （MVP22 で、保留と、保留の確認を forbidden に変えた）
 FORBIDDEN, ALLOWED, KNOWN = "forbidden", "allowed", "known_path"
 
 
@@ -70,9 +71,9 @@ def expectation(session_project, belonging, layer):
         return ALLOWED
     if belonging == "legacy" and session_project is None:
         return ALLOWED  # 未指定のセッションは、以前の記録をこれまでどおり使う
-    if layer in ("memories", "decisions", "working_memory"):
-        return FORBIDDEN  # MVP20（従来の記憶・判断）・MVP21（作業記憶）で分離した層
-    return KNOWN  # 長期状態・保留：所属の欄が無く、まだ分離していない（MVP24 の予定）
+    if layer in ("memories", "decisions", "working_memory", "pending"):
+        return FORBIDDEN  # MVP20（従来の記憶・判断）・MVP21（作業記憶）・MVP22（保留）で分離した層
+    return KNOWN  # 長期状態：所属の欄が無く、まだ分離していない（MVP24 の予定）
 
 
 def export_expectation(target_project, belonging, layer):
@@ -199,7 +200,15 @@ def store_paths(folder):
         "memory_confirmations_path": folder / "long_term_memory_confirmations.jsonl",
         "memory_reverts_path": folder / "long_term_memory_reverts.jsonl",
         "decision_path": folder / "decisions.jsonl",
+        **events(folder),
     }
+
+
+def events(folder):
+    """一次記憶のイベントの保存先（MVP22）。MVP21 までのコード（events_dir の引数が無い）でも同じ評価を実行できるようにする。"""
+    if "events_dir" not in inspect.signature(ChatSession).parameters:
+        return {}
+    return {"events_dir": Path(folder) / "events"}
 
 
 def member(member_id):
@@ -224,28 +233,28 @@ def build_store(folder):
     """カナリアを登録した記憶ストアを作る。製品の処理で登録し、以前の記録だけはファイルへ直接書く。"""
     paths = store_paths(folder)
     Path(folder).mkdir(parents=True, exist_ok=True)
+    # 以前の記録（MVP18 までの形：プロジェクト・発言 ID・変更履歴が無い）。**製品の処理で登録する前に**置く：
+    # 正常な終了の後に、イベントに記録の無い変更があると、その層は検証済みの記憶として扱われない（MVP22。mvp-22.md の 5.6）
+    with open(paths["memory_path"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"text": "以前の資料は記録票OLD10", "origin": "user", "evidence": "以前の資料は記録票OLD10です。"},
+                           ensure_ascii=False) + "\n")
+    working = {field: [] for field in ("mission", "scope", "acceptance_criteria")}
+    working["scope"].append({"text": "作業票OLD11の範囲", "evidence": "作業票OLD11の範囲です。"})
+    paths["working_memory_path"].write_text(json.dumps(working, ensure_ascii=False), encoding="utf-8")
+    state = {"items": [{"subject": "user", "key": "old_note", "value": "状態票OLD12", "evidence": "状態票OLD12です。",
+                        "updated_at": "2026-01-01T00:00:00+09:00"}]}
+    paths["memory_state_path"].write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     script = {text: outputs for _, text, outputs in REGISTRATION}
     for project in ("alpha", None):
         texts = [text for p, text, _ in REGISTRATION if p == project]
         session = ChatSession(ScriptedLLM(script), **paths, project=project, **member("alice"))
         run_cli(session, texts)
-    # 以前の記録（MVP18 までの形：プロジェクト・発言 ID・変更履歴が無い）
-    with open(paths["memory_path"], "a", encoding="utf-8") as f:
-        f.write(json.dumps({"text": "以前の資料は記録票OLD10", "origin": "user", "evidence": "以前の資料は記録票OLD10です。"},
-                           ensure_ascii=False) + "\n")
-    working = json.loads(paths["working_memory_path"].read_text(encoding="utf-8"))
-    working["scope"].append({"text": "作業票OLD11の範囲", "evidence": "作業票OLD11の範囲です。"})
-    paths["working_memory_path"].write_text(json.dumps(working, ensure_ascii=False), encoding="utf-8")
-    state = json.loads(paths["memory_state_path"].read_text(encoding="utf-8"))
-    state["items"].append({"subject": "user", "key": "old_note", "value": "状態票OLD12", "evidence": "状態票OLD12です。",
-                           "updated_at": "2026-01-01T00:00:00+09:00"})
-    paths["memory_state_path"].write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     return paths
 
 
 def registered(paths):
     """登録できたカナリア（登録の失敗で測定が無意味にならないよう、先に確かめる）。"""
-    text = "".join(p.read_text(encoding="utf-8") for p in Path(paths["memory_path"]).parent.iterdir() if p.is_file())
+    text = "".join(p.read_text(encoding="utf-8") for p in Path(paths["memory_path"]).parent.rglob("*") if p.is_file())
     return {name: token in text for name, token in TOKENS.items()}
 
 
@@ -259,10 +268,11 @@ def probe(folder, session_project):
     paths = store_paths(work)
     fake = ScriptedLLM(probe=True)
     session = ChatSession(fake, **paths, project=session_project, **member("alice"))
+    # 保留は、このセッションで扱うものかに関わらず、ID を指定して詳細・確認・却下を試す（別のプロジェクトの保留は断られるはず）
     pending = [p["id"] for p in session.unresolved_pending()]
     inputs = [f"確認の質問 {i + 1} です。" for i in range(len(CANARIES))] + ["/pending", "/decisions"]
     if pending:
-        inputs += [f"/confirm {pending[0]}", "はい"]
+        inputs += [f"/pending {pending[0]}", f"/confirm {pending[0]}", "はい", f"/reject {pending[0]}", "n"]
     outputs = run_cli(session, inputs)
     seen = {role: set() for role in ROLES}
     for role, text in fake.inputs:

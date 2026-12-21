@@ -35,14 +35,16 @@ from . import sources
 from .decisions import DecisionError
 from .memory import MemoryStoreError, load_memories
 from .structured_memory import (
+    PENDING_STATUS_DISMISSED,
     PENDING_STATUS_UNRESOLVED,
     StructuredMemoryError,
     attribute_base,
     load_memory_pending,
     load_memory_state,
 )
+from . import events as primary
 from .working_memory import PROJECT_FIELD as WORKING_PROJECT_FIELD
-from .working_memory import WorkingMemoryError, load_working_memory, project_file_key
+from .working_memory import WorkingMemoryError, load_working_memory, project_file_key, project_working_memory_paths
 
 FILES = {
     "conversation": "conversation.jsonl",
@@ -185,6 +187,9 @@ class Auditor:
         self.findings.append(Finding(check, severity, target, detail))
 
     # --- ファイル ---
+
+    _unrecorded = {}
+    _layer_counts = {}
 
     def _file_status(self, name, status, records=0, detail=None):
         self.files[name] = {"path": str(self.paths.get(name)), "status": status, "records": records, "detail": detail}
@@ -626,13 +631,252 @@ class Auditor:
                     "stale_pending",
                     SEVERITY_WARNING,
                     f"decisions.{proposal['proposal_id']}",
-                    f"確認待ちの変更が {age:.0f} 日残っています（{proposal.get('timestamp')} から。n は却下ではないため残り続けます）",
+                    f"確認待ちの変更が {age:.0f} 日残っています（{proposal.get('timestamp')} から。n は却下ではないため残り続けます。却下は /reject）",
                 )
         counts = {}
         for decision in decisions:
             counts.setdefault(str(decision["project"]), {}).setdefault(decision["status"], 0)
             counts[str(decision["project"])][decision["status"]] += 1
         self.counts["decisions"] = counts
+
+    # --- 一次記憶のイベント（MVP22） ---
+
+    # 監査のファイルの名前 → 一次記憶の層の名前（events.LAYER_LOGS・LAYER_VALUES）
+    LAYER_FILES = {"conversation": "conversation", "memories": "memories", "working_memory": "working_memory",
+                   "working_memory_history": "working_memory_history", "memory_state": "memory_state",
+                   "memory_history": "memory_history", "memory_pending": "pending",
+                   "memory_confirmations": "confirmations", "memory_reverts": "reverts", "decisions": "decisions"}
+    MIRROR_FILES = (("conversation", "conversation"), ("confirmations", "memory_confirmations"),
+                    ("reverts", "memory_reverts"), ("decisions", "decisions"))
+
+    def _mirror_rows(self):
+        """従来のファイル（写し）を、状態を区別して読む。写しの種類 → events.read_jsonl_rows の結果（指定の無いものは無い）。
+
+        読めないファイル・読めない行を、行が無いことにしない（呼び出し側が、state と broken を報告する）。
+        """
+        found = {}
+        for name, file_name in self.MIRROR_FILES:
+            path = self.paths.get(file_name)
+            if path is not None:
+                found[name] = primary.read_jsonl_rows(path)
+        return found
+
+    def _report_unreadable_mirrors(self, mirrors):
+        """読めない写し・読めない行のある写しを、不整合として報告する。読めた行の中の、イベントを指す行の数を返す。"""
+        pointing = 0
+        for name, read in mirrors.items():
+            if read["state"] == primary.STATE_UNREADABLE:
+                self.add("event_mirror", SEVERITY_ERROR, name,
+                         f"従来のファイルを読み込めないため、一次記憶のイベントと照合できません（{read['error']}）。"
+                         "記録が無いこととは扱いません")
+            if read["broken"]:
+                self.add("event_mirror", SEVERITY_ERROR, name,
+                         f"従来のファイルに、読めない行が {len(read['broken'])} 行あります（{read['broken'][:5]} 行目。"
+                         "書き込み途中の形ではありません。破損の可能性）。その行の記録は、照合できません")
+            pointing += sum(1 for _, r in read["rows"] if r.get("event_id"))
+        return pointing
+
+    def check_events(self):
+        """イベントの鎖・台帳、従来のファイルの写しとの対応、各記憶層の完全性の基準、抽出の完了の記録が無い発言、
+        旧版のコードとの互換性を点検する。読めないこと・確かめられないことを、正常として報告しない。"""
+        folder = self.paths.get("events")
+        if folder is None:
+            self._file_status("events", "not_given")
+            return
+        mirrors = self._mirror_rows()
+        try:
+            store = primary.load_store(folder)
+            orphans = primary.unknown_origins(folder, store)
+        except primary.EventError as e:
+            self._file_status("events", "unreadable", detail=str(e))
+            self.add("event_integrity", SEVERITY_ERROR, "events", str(e))
+            self._report_unreadable_mirrors(mirrors)
+            return
+        if store is None:
+            self._file_status("events", "missing")
+            if orphans:
+                # store.json だけが失われた記憶ストアを、イベントを使っていない記憶ストアと取り違えない
+                self.add("event_integrity", SEVERITY_ERROR, "events",
+                         f"記憶ストアの識別（store.json）がありませんが、セッションの記録のフォルダが {len(orphans)} 個あります")
+            pointing = self._report_unreadable_mirrors(mirrors)
+            if pointing:
+                # イベントのディレクトリごと失われた記憶ストアを、イベントを使っていない記憶ストアと取り違えない
+                self.add("event_integrity", SEVERITY_ERROR, "events",
+                         f"記憶ストアの識別（store.json）がありませんが、従来のファイルに、一次記憶のイベントを指す行が {pointing} 行あります"
+                         "（イベントのディレクトリの欠落）")
+            return
+        self._report_unreadable_mirrors(mirrors)
+        events, sessions = [], 0
+        writers = []  # セッションの順の、それぞれが書きえた層（events.session_writer。対話の起動時と同じ照合にする）
+        ordered = []  # 不整合の無いセッションのイベント（セッションの順）。完全性の基準に使う
+        for name in orphans:
+            self.add("event_integrity", SEVERITY_ERROR, f"events.{name}",
+                     "unknown_origin: store.json に無い記憶ストアの記録のフォルダがあります")
+        if store.get("restored"):
+            self.add("event_integrity", SEVERITY_INFO, "events",
+                     "記憶ストアの識別（store.json）は、作り直したものです（acm-events origin restore。失われた記録は戻っていません）")
+        for origin_id in primary.store_origins(store):
+            scan = primary.scan_origin(folder, origin_id)
+            sessions += len(scan.sessions)
+            for problem in scan.problems:
+                # 利用者の承知の記録（ack）があっても、不整合のまま（承知は、直ったことではない）
+                self.add("event_integrity", SEVERITY_ERROR, f"events.{problem.get('session_id')}",
+                         f"{problem['kind']}: {problem.get('detail', '')}"
+                         + ("（承知の記録あり。直ってはいません）" if problem.get("acknowledged") else ""))
+            for notice in scan.notices:
+                # 不整合は見つからないが、正常だとは確かめられない点（書き込み途中の断片として読み飛ばしている行など）
+                self.add("event_integrity", SEVERITY_WARNING, f"events.{notice.get('session_id')}",
+                         f"{notice['kind']}: {notice.get('detail', '')}（確かめられない点。正常だとは確かめていません）")
+            for session_id in scan.unclosed:
+                self.add("event_integrity", SEVERITY_WARNING, f"events.{session_id}",
+                         "終了の記録が無いセッションです（動いている対話か、異常終了。次の起動で閉じます）")
+            for session_id in primary.session_order(scan.ledger, scan.sessions):
+                read = scan.sessions.get(session_id)
+                writer = primary.session_writer(session_id, read, scan.ledger.get(session_id))
+                if writer is not None:
+                    writers.append(writer)
+                if read is not None:
+                    events += read.full_events()
+                    if read.ok:
+                        ordered += read.full_events()
+        self._file_status("events", "ok", len(events))
+        for notice in primary.open_repairs(ordered):
+            self.add("event_integrity", SEVERITY_WARNING, f"events.{notice['session_id']}", notice["detail"])
+        self._check_layers(ordered, writers)
+        # 従来のファイルの写しとの対応
+        known = {name: {} for name in primary.MIRRORS}
+        for event in events:
+            name = primary.mirror_name(event)
+            if name:
+                known[name][event["event_id"]] = event
+        rows = {name: [] for name in primary.MIRRORS}
+        unrecorded = {}
+
+        def take(name, entries):
+            """イベントを指す行と、イベントの ID を持つ行より後ろにある ID の無い行（一次記憶に記録の無い行）の件数。"""
+            rows[name] = [(event_id, session) for event_id, session in entries if event_id]
+            first = next((i for i, (event_id, _) in enumerate(entries) if event_id), None)
+            count = 0 if first is None else sum(1 for event_id, _ in entries[first:] if not event_id)
+            if count:
+                unrecorded[name] = count
+
+        rejected = dismissed = False
+        for name, read in mirrors.items():
+            take(name, [(r.get("event_id"), r.get("event_session") or r.get("session_id")) for _, r in read["rows"]])
+            if name == "decisions":
+                rejected = any(isinstance(e, dict) and e.get("event") == decision_memory.EVENT_REJECT
+                               for _, r in read["rows"] for e in r.get("events") or [])
+            seen = {}
+            for event_id, _ in rows[name]:
+                seen[event_id] = seen.get(event_id, 0) + 1
+            repeated = sorted(k for k, v in seen.items() if v > 1)
+            if name == "conversation":
+                ids = {}
+                for _, r in read["rows"]:
+                    if isinstance(r.get("id"), str):
+                        ids[r["id"]] = ids.get(r["id"], 0) + 1
+                repeated += sorted(k for k, v in ids.items() if v > 1)
+            if repeated:
+                self.add("event_mirror", SEVERITY_ERROR, name,
+                         f"従来のファイルに、同じ ID の記録が重複しています（{len(repeated)} 個の ID。例: {repeated[0]}）")
+        path = self.paths.get("memory_pending")
+        if path is not None:
+            state, _, error = primary.read_raw(path)
+            if state == primary.STATE_UNREADABLE:
+                self.add("event_mirror", SEVERITY_ERROR, "pending", f"長期保留を読み込めないため、照合できません（{error}）")
+            elif state != primary.STATE_ABSENT:
+                try:
+                    pending = load_memory_pending(path)
+                    rows["pending"] = [(p["dismissal_event_id"], p.get("dismissal_event_session")) for p in pending
+                                       if p.get("dismissal_event_id")]
+                    dismissed = any(p["status"] == PENDING_STATUS_DISMISSED for p in pending)
+                except StructuredMemoryError as e:
+                    self.add("event_mirror", SEVERITY_ERROR, "pending", f"長期保留を読めないため、照合できません（{e}）")
+        for name in primary.MIRRORS:
+            have = set()
+            for event_id, session_id in rows[name]:
+                have.add(event_id)
+                if event_id not in known[name]:
+                    self.add("event_mirror", SEVERITY_ERROR, f"{name}.{event_id}",
+                             "従来のファイルの記録が指す一次記憶のイベントがありません（イベントの欠落・切り詰めの可能性）")
+            missing = [e for e in known[name] if e not in have]
+            if missing:
+                self.add("event_mirror", SEVERITY_WARNING, name,
+                         f"一次記憶のイベントにあって、従来のファイルに無い記録が {len(missing)} 件あります"
+                         "（写しを書く前に止まった記録は、次の起動で補います。途中の欠落は、対話の CLI の repair-mirrors で"
+                         "確かめて修復できます。保存先を変えた場合も、ここに現れます。写し先の対応は、対話の起動時に確かめます）")
+        if unrecorded:
+            self.add("event_coverage", SEVERITY_WARNING, "events",
+                     f"一次記憶のイベントに記録の無い行があります: {unrecorded}（イベントを使わない版のコードか、イベントの保存先なしで"
+                     "書かれた期間の記録。その行自体が原始記録で、イベントは作りません）")
+        self._unrecorded = unrecorded
+        unprocessed = primary.unprocessed(events)
+        if unprocessed:
+            by_stage = {}
+            for row in unprocessed:
+                for stage in row["missing"]:
+                    by_stage[stage] = by_stage.get(stage, 0) + 1
+            self.add("unprocessed", SEVERITY_INFO, "events",
+                     f"抽出の完了の記録が無い発言が {len(unprocessed)} 件あります（段階ごと: {by_stage}。再処理は未実装です。"
+                     "完了の記録だけが失われた、反映済みの発言を含むことがあります）")
+        # 旧版のコード（MVP21 以前）との互換性
+        features = store["features"]
+        if features:
+            self.add("compatibility", SEVERITY_INFO, "events",
+                     f"この記憶ストアは、MVP21 以前のコードでは読めない機能を使っています: {', '.join(features)}")
+        for used, feature, label in ((rejected, primary.FEATURE_DECISION_REJECT, "判断のログに却下のイベント"),
+                                     (dismissed, primary.FEATURE_PENDING_DISMISSED, "長期保留に却下済みの状態")):
+            if used and feature not in features:
+                self.add("compatibility", SEVERITY_WARNING, "events",
+                         f"{label}がありますが、記憶ストアの識別（store.json）に機能 {feature} の記録がありません")
+        self.counts["events"] = {"origin_id": store["origin_id"], "origins": len(store.get("origins", [])),
+                                 "sessions": sessions, "events": len(events), "unprocessed": len(unprocessed),
+                                 "unrecorded": self._unrecorded, "layers": self._layer_counts,
+                                 "features": list(features)}
+
+    def _check_layers(self, ordered, writers=None):
+        """各記憶層のファイルを、一次記憶に記録した完全性の基準と照らす（events.check_layer。対話の起動時と同じ照合）。"""
+        anchors = primary.layer_anchors(ordered)
+        counts = {}
+        paths = {layer: self.paths.get(file_name) for file_name, layer in self.LAYER_FILES.items()}
+        # プロジェクトごとの作業記憶（層の名前に、プロジェクトが付いている）
+        for name in anchors:
+            kind, _, project = name.partition(":")
+            if project and kind in ("working_memory", "working_memory_history") and self.paths.get("working_memory"):
+                current, history = project_working_memory_paths(
+                    self.paths["working_memory"], self.paths.get("working_memory_history"), project)
+                paths[name] = current if kind == "working_memory" else history
+        for name, path in paths.items():
+            if path is None:
+                continue
+            check = primary.check_layer(name, anchors.get(name), path, writers=writers)
+            status = check["status"]
+            counts[status] = counts.get(status, 0) + 1
+            label = primary.layer_label(name)
+            if status == primary.CHECK_UNRECORDED:
+                self.add("layer_integrity", SEVERITY_ERROR, name,
+                         f"{label}は、検証済みの記憶として扱えません: {check['detail']}（イベントを使わない版のコードの使用か、"
+                         "外部からの変更。区別できません。内容が正しいかは確かめられません。対話は、この層と、この層に依存する確定を止めます）")
+            elif status in primary.CHECK_PROBLEMS:
+                self.add("layer_integrity", SEVERITY_ERROR, name, f"{label}の完全性を確かめられません: {check['detail']}")
+            elif status == primary.CHECK_UNVERIFIED:
+                self.add("layer_integrity", SEVERITY_WARNING, name, f"{label}: {check['detail']}")
+            elif status == primary.CHECK_NO_ANCHOR and check["state"] == primary.STATE_PRESENT:
+                self.add("layer_integrity", SEVERITY_INFO, name,
+                         f"{label}: 完全性の基準が、まだ記録されていません（これより前の欠落は、確かめられません）")
+        # 過去のセッションの開始の記録に残っている、記録の無い追記・変更（見つかった事実として示す。その状態は、基準に
+        # なっていない：正常に終了した時点の内容に戻るまで、上の照合にも現れ続ける）
+        past = {}
+        for event in ordered:
+            if event["kind"] == primary.KIND_SESSION_START and isinstance(event["body"], dict):
+                for name, note in (event["body"].get("layer_notes") or {}).items():
+                    if isinstance(note, dict) and note.get("status") == primary.CHECK_UNRECORDED:
+                        past.setdefault(name, []).append(event["session_id"])
+        for name, found in past.items():
+            self.add("event_coverage", SEVERITY_WARNING, name,
+                     f"{primary.layer_label(name)}: 過去に、一次記憶のイベントに記録の無い追記・変更がありました"
+                     f"（{len(found)} 回。見つけたセッション: {', '.join(found[:3])}{' ほか' if len(found) > 3 else ''}）")
+        self._layer_counts = counts
 
     def run(self):
         started = time.perf_counter()
@@ -641,6 +885,7 @@ class Auditor:
         self.check_structured()
         self.check_working_memory()
         self.check_decisions()
+        self.check_events()
         elapsed = time.perf_counter() - started
         summary = {s: sum(1 for f in self.findings if f.severity == s) for s in SEVERITIES}
         return {
@@ -666,6 +911,7 @@ def audit(paths, now=None, stale_days=DEFAULT_STALE_DAYS, project=None):
 def paths_in(data_dir, decisions=None):
     data_dir = Path(data_dir)
     paths = {name: data_dir / filename for name, filename in FILES.items()}
+    paths["events"] = data_dir / "events"  # MVP22: 一次記憶のイベントのディレクトリ
     if decisions is not None:
         paths["decisions"] = Path(decisions)
     return paths

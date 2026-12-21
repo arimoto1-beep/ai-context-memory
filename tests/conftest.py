@@ -33,6 +33,7 @@ STORAGE_ENV = (
     "ACM_LONG_TERM_MEMORY_REVERTS_FILE",
     "ACM_DECISIONS_FILE",
     "ACM_AI_CALL_LOG_FILE",
+    "ACM_EVENTS_DIR",
 )
 
 _PROTECTED = os.path.normcase(str(REPO_DATA))
@@ -85,3 +86,10 @@ def keep_out_of_the_real_data_directory(tmp_path_factory, monkeypatch):
     before = _listing()
     yield
     assert _listing() == before, "テストが実データ領域（data/）のファイルを変えました"
+
+
+@pytest.fixture(autouse=True)
+def _no_test_runner_arguments(monkeypatch):
+    """対話の CLI（cli.main）は、引数を渡さなければコマンドラインの引数（sys.argv）を読む。テストの実行時の引数（pytest の
+    オプションやファイル名）を、対話の CLI のコマンドとして読ませない。引数を試すテストは、main に直接渡すか、自分で設定する。"""
+    monkeypatch.setattr(sys, "argv", ["ai-context-memory"])

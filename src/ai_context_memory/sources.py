@@ -279,14 +279,16 @@ def read_conversation(path):
     except OSError as e:
         log.error = f"読み込めませんでした ({e})"
         return log
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError as e:
-        log.error = f"UTF-8 として読めません ({e})"
-        return log
-    log.incomplete_tail = bool(text) and not text.endswith("\n")
-    for number, line in enumerate(text.split("\n"), start=1):
-        if not line.strip():
+    log.incomplete_tail = bool(raw) and not raw.endswith(b"\n")
+    # 行ごとに読む：書き込みの途中で止まった行（文字の途中で切れた行）が1つあっても、ほかの行を読めないことにしない。
+    # 読めない行は、行の問題として残す（無い行として扱わない）
+    for number, chunk in enumerate(raw.split(b"\n"), start=1):
+        if not chunk.strip():
+            continue
+        try:
+            line = chunk.decode("utf-8-sig" if number == 1 else "utf-8")
+        except UnicodeDecodeError as e:
+            log.problems.append({"line": number, "kind": "broken_utf8", "detail": f"UTF-8 として読めません ({e.reason})"})
             continue
         try:
             data = json.loads(line)

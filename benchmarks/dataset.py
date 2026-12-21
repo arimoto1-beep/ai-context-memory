@@ -495,6 +495,14 @@ def build_store(folder, total, seed=19):
     }
 
 
+def session_paths(folder):
+    """対話のセッションへ渡す保存先。正解ストアのファイルに、一次記憶のイベントの保存先（MVP22）を足す。
+
+    実際の AI の評価（ai_eval）が、製品の既定（イベントあり）と同じ経路を通るようにするため。
+    """
+    return {**gold_store_paths(folder), "events_dir": Path(folder) / "events"}
+
+
 def gold_store_paths(folder):
     folder = Path(folder)
     return {

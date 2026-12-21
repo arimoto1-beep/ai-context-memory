@@ -300,7 +300,7 @@ def worker(trial_dir):
             store.mkdir()
             transcript = []
             for project in (dataset.PROJECT, dataset.OTHER_PROJECT):
-                session = ChatSession(model, **dataset.gold_store_paths(store), project=project)
+                session = ChatSession(model, **dataset.session_paths(store), project=project)
                 for key, when, utterance_project, text in dataset.UTTERANCES:
                     if utterance_project != project:
                         continue
@@ -313,7 +313,7 @@ def worker(trial_dir):
         else:
             shutil.copytree(spec["source"], store)
             question = next(q for q in dataset.QUESTIONS if q["id"] == spec["question"])
-            session = ChatSession(model, **dataset.gold_store_paths(store), project=question["project"])
+            session = ChatSession(model, **dataset.session_paths(store), project=question["project"])
             session.begin_turn()
             retrieval = session.retrieve(question["text"])
             context = context_text(session, retrieval)

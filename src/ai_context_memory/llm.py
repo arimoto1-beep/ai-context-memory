@@ -579,6 +579,46 @@ DECISION_SYSTEM_PROMPT = (
 API_BILLING_ENV_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 
+# 完全性を確かめられず、内容を渡さなかった記憶層があるターンだけ、回答 AI のシステムプロンプトの後ろに足す
+# （そういう層が無いターンの入力は、これまでと同じ）
+WITHHELD_SYSTEM_PROMPT = (
+    "[retrieval status] に withheld layers の行があるとき、そこに挙げた記憶層は、保存されている記録の完全性を"
+    "確かめられなかったため、このターンでは内容を渡していません。"
+    "withheld は、その層に記録が保存されていないこと（none_stored）とも、検索して見つからなかったこと（no_match）とも違います。"
+    "記録はあるかもしれませんが、正しいと確かめられないので使っていません。"
+    "withheld の層にあるはずの内容（作業記憶、判断・方針、記憶の値、保留、変更履歴など）を、推測・一般論・"
+    "この会話の外の知識で補わないでください。"
+    "その層の内容が質問に関係するときは、その記録は完全性を確かめられないため今回は参照できないこと、"
+    "記録が無いという意味ではないことを、はっきり伝えてください。"
+    "withheld でない層で渡した記憶は、そのまま有効です。渡した記憶で答えられることは、これまでどおり答えてください。"
+    "working memory が withheld のときは、[working memory] のブロックが無くても、作業記憶が空だとは述べないでください。"
+    "[project decisions] の status が withheld のときは、方針が無いとは言わず、判断の記録を今回は参照できないと伝えてください。"
+    "conversation log が withheld のときは、記憶の出典の発言を確かめられないため、一部の記憶を検索の対象にしていません。"
+    "confirmation log・revert log が withheld のときは、変更履歴に、確認の質問・回答・承認の原文を付けていません。"
+    "括弧の中は層の状態です。unreadable は読み取れない、missing_or_truncated はファイルが無い・空・短くなっている、"
+    "content_changed は以前に確かめた内容が変わっている、changed_after_last_verified_end は最後に正常に確かめた後に"
+    "変更・追記されている、records_missing は記録の一部が無い、location_not_verified は保存先との対応を確かめられないことを表します。"
+    "原因や復旧の方法を推測して述べないでください。"
+)
+WITHHELD_LAYER_LABELS = {
+    "conversation": "conversation log",
+    "memories": "retrieved memories",
+    "working_memory": "working memory",
+    "working_memory_history": "working memory history",
+    "memory_state": "long-term memory state",
+    "memory_history": "long-term memory history",
+    "pending": "long-term memory pending",
+    "confirmations": "confirmation log",
+    "reverts": "revert log",
+    "decisions": "project decisions",
+}
+
+
+def has_withheld(retrieval_status=None, decision_context=None):
+    """このターンに、完全性を確かめられず内容を渡さなかった記憶層があるか。"""
+    return bool((retrieval_status or {}).get("withheld")) or (decision_context or {}).get("status") == "withheld"
+
+
 class LLMError(Exception):
     """LLM呼び出しの失敗。メッセージはそのままユーザーに表示できる。"""
 
@@ -749,6 +789,8 @@ def _status_scope_line(scope, status):
             text += f" ({status['omitted_attributes']} more matching attributes not included)"
     elif scope == "history" and result == "not_included":
         text = f"not_included ({status['omitted_attributes']} matching attributes)"
+    elif result == "withheld":
+        text = f"withheld ({status['state']})"
     elif result == "found":
         text = f"found {status['count']}"
         if status.get("omitted_attributes"):
@@ -767,13 +809,17 @@ def format_retrieval_status(status):
     """
     if not status:
         return ""
-    lines = [f"search: {status['search']}"]
+    lines = [f"search: {status['search']}"] if "search" in status else []
     attribute_list = status.get("attribute_list")
     if attribute_list:
         lines.append(f"attribute list: {attribute_list['result']} ({attribute_list['count']} attributes)")
     if status.get("attributes") is not None:
         lines.append(f"attributes identified: {', '.join(status['attributes']) or 'none'}")
-    lines += [_status_scope_line(scope, scope_status) for scope, scope_status in status["scopes"]]
+    lines += [_status_scope_line(scope, scope_status) for scope, scope_status in status.get("scopes", ())]
+    if status.get("withheld"):
+        # 完全性を確かめられず、内容を渡さなかった層と状態（記録が無いこととは区別する。値・パスは含めない）
+        lines.append(f"withheld layers: {len(status['withheld'])} (integrity could not be verified; contents not provided this turn)")
+        lines += [f"- {WITHHELD_LAYER_LABELS.get(item['layer'], item['layer'])}: {item['state']}" for item in status["withheld"]]
     if status.get("memories_not_searched"):
         # プロジェクトを確かめられず、検索の対象にしなかった従来の記憶（件数だけ。記憶が無いことと区別する）
         lines.append(f"memories not searched: {status['memories_not_searched']} (project could not be confirmed)")
@@ -827,6 +873,8 @@ def format_decisions(context, for_extraction=False):
         return ""
     project = context.get("project")
     project_text = project if project is not None else "not set"
+    if context["status"] == "withheld" and not for_extraction:
+        return f"[project decisions]\nproject: {project_text}\nstatus: withheld ({context['state']})\n[/project decisions]"
     if context["status"] != "available":
         body = f"project: {project_text}\nstatus: unavailable"
         if for_extraction:
@@ -1067,7 +1115,7 @@ class ClaudeCLI:
         """現在の会話履歴と、作業記憶、検索で取得した記憶・現在値・保留・変更履歴、検索の状態、
         現在のプロジェクトの判断を渡し、アシスタントの応答テキストを返す。"""
         return self._run(
-            SYSTEM_PROMPT,
+            SYSTEM_PROMPT + (WITHHELD_SYSTEM_PROMPT if has_withheld(retrieval_status, decision_context) else ""),
             format_prompt(
                 messages,
                 memories,

@@ -13,10 +13,11 @@ dependencies = []
 dev = ["pytest"]
 
 [project.scripts]
-ai-context-memory = "ai_context_memory.cli:main"
+ai-context-memory = "ai_context_memory.cli:entry"
 acm-context = "ai_context_memory.context_cli:main"
 acm-audit = "ai_context_memory.audit:main"
 acm-intake = "ai_context_memory.intake:main"
+acm-events = "ai_context_memory.events:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

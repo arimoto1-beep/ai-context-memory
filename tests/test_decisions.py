@@ -767,7 +767,7 @@ def test_ending_two_decisions_from_one_utterance_needs_two_confirmations(paths):
 def test_declining_is_not_rejecting(paths):
     session = held_end_session(paths)
     outputs = run_cli(session, ["/confirm dp001", "n", "/pending"])
-    assert any("確認待ちのまま残ります（却下ではありません）" in line for line in outputs)
+    assert any("確認待ちのまま残ります（却下ではありません" in line for line in outputs)
     assert any(line.startswith("[判断保留] dp001") for line in outputs)
 
 

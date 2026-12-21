@@ -66,7 +66,11 @@ PENDING_STATUS_RESOLVED = "resolved"
 # 解決した確認が /revert で取り消された保留。解決の記録はそのまま残し、取り消しは reverted_by / reverted_at に残す。
 # 発言は撤回されていないので、同じ発言の新しい保留（reopened_from がこの保留の id）を作る
 PENDING_STATUS_REVERTED = "reverted"
-PENDING_STATUSES = (PENDING_STATUS_UNRESOLVED, PENDING_STATUS_RESOLVED, PENDING_STATUS_REVERTED)
+# MVP22: 利用者が /reject で却下した保留。現在値は変えず、保留の記録は残す。却下の記録は dismissed_at / dismissal_event_id
+# （一次記憶のイベントの ID）に残す。**この状態のある保留のファイルは、MVP21 以前のコードでは読めない**
+PENDING_STATUS_DISMISSED = "dismissed"
+PENDING_STATUSES = (PENDING_STATUS_UNRESOLVED, PENDING_STATUS_RESOLVED, PENDING_STATUS_REVERTED, PENDING_STATUS_DISMISSED)
+LEGACY_PENDING_STATUSES = (PENDING_STATUS_UNRESOLVED, PENDING_STATUS_RESOLVED, PENDING_STATUS_REVERTED)
 # 保留の1項目が持つキー（保存する順）。id / subject / evidence / created_at は必須、それ以外は文字列か null
 PENDING_KEYS = (
     "id",
@@ -96,7 +100,8 @@ PENDING_REQUIRED_KEYS = ("id", "subject", "evidence", "created_at")
 # MVP19: 保留の根拠にした発言の、会話原文の発言 ID（sources.py）。ある保留だけが持つ（MVP18 までの保留には無い）
 # MVP21: 保留にした発言の時期についての、抽出AIの判断（temporal_scope）。current 以外（予定・一時的・過去）と記録された保留は、
 # 確認（/confirm）で現在の値として確定させない（confirmation.resolution_problem）。MVP20 までの保留には無い
-PENDING_OPTIONAL_KEYS = ("utterance_id", "temporal_scope")
+# MVP22: 却下した日時と、却下を記録した一次記憶のイベントの ID。却下した保留だけが持つ
+PENDING_OPTIONAL_KEYS = ("utterance_id", "temporal_scope", "dismissed_at", "dismissal_event_id", "dismissal_event_session")
 NON_CURRENT_TEMPORAL_SCOPES = {"future": "これからの予定", "temporary": "一時的な状況", "past": "過去のこと"}
 
 # MVP15: 関係判断AI（抽出AI）へ渡す長期状態の範囲。属性数（番号付きの key は番号の無い key にまとめた数）で決める。

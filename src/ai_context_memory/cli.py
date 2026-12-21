@@ -17,6 +17,7 @@ from . import sources
 from .confirmation import QUESTION_SOURCE_PENDING, ConfirmationError
 from .decisions import DecisionError
 from .history import HistoryError
+from . import events as primary
 from .locking import LockBusy, WriterLock
 from .llm import ClaudeCLI, LLMError
 from .memory import MemoryStoreError
@@ -59,12 +60,15 @@ COMMAND_CONFIRM = "/confirm"
 COMMAND_CANCEL = "/cancel"
 COMMAND_REVERT = "/revert"
 COMMAND_DECISIONS = "/decisions"
+COMMAND_REJECT = "/reject"  # MVP22: 確認待ち（dp…）・保留（p…）の却下
+DEFAULT_EVENTS_DIR_NAME = "events"
+DECISION_LABELS = {"confirm": "判断の確認", "revert": "判断の取り消し", "reject": "判断の却下", "dismiss": "保留の却下"}
 
 
 def parse_command(user_text):
     """確認・取り消しのコマンドなら (コマンド, 引数か None) を、そうでなければ None を返す。"""
     parts = user_text.split()
-    if parts[0] in (COMMAND_PENDING, COMMAND_CONFIRM, COMMAND_REVERT, COMMAND_DECISIONS) and len(parts) <= 2:
+    if parts[0] in (COMMAND_PENDING, COMMAND_CONFIRM, COMMAND_REVERT, COMMAND_DECISIONS, COMMAND_REJECT) and len(parts) <= 2:
         return parts[0], parts[1] if len(parts) == 2 else None
     if parts[0] == COMMAND_CANCEL and len(parts) == 1:
         return parts[0], None
@@ -74,6 +78,9 @@ def parse_command(user_text):
 def run(session, input_fn=input, output_fn=print):
     output_fn("チャットを開始します。終了するには exit または quit と入力してください。")
     while True:
+        # 一次記憶のイベントの追記の途中で中断された（Ctrl+C）後は、以後のイベントを書かない。そのことを1回だけ伝える
+        for warning in session.event_interruption_warnings():
+            output_fn(f"[警告] {warning}")
         try:
             user_text = input_fn("\nあなた> ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -120,6 +127,9 @@ def run(session, input_fn=input, output_fn=print):
                 for warning in session.cancel_confirmation(f"確認中に {command[0]} が入力されました"):
                     output_fn(f"[警告] {warning}")
                 output_fn("[確認] 確認を取り消しました。保留はそのままです")
+            # MVP22: コマンドの入力も、利用者の操作として一次記憶に残す
+            for warning in session.record_command(user_text):
+                output_fn(f"[警告] {warning}")
             run_command(session, command, output_fn)
             continue
 
@@ -138,6 +148,8 @@ def run(session, input_fn=input, output_fn=print):
 
         normal_turn(session, user_text, output_fn)
 
+    for warning in session.close():
+        output_fn(f"[警告] {warning}")
     output_fn("終了します。")
 
 
@@ -156,6 +168,13 @@ def run_command(session, command, output_fn):
             lines = lines + format_decision_proposals(session)
         for line in lines:
             output_fn(line)
+        return
+    if name == COMMAND_REJECT:
+        if argument is None:
+            output_fn("[却下] 却下する確認待ち・保留の ID を指定してください（例: /reject dp001、/reject p001）。一覧は /pending")
+            return
+        kind = "reject" if decision_memory.PROPOSAL_ID_PATTERN.fullmatch(argument) else "dismiss"
+        run_decision_operation(session, kind, argument, output_fn)
         return
     if name == COMMAND_REVERT:
         if argument and decision_memory.CHANGE_ID_PATTERN.fullmatch(argument):
@@ -200,14 +219,19 @@ def run_command(session, command, output_fn):
 
 
 def run_decision_operation(session, kind, target_id, output_fn):
-    """/confirm dp…（確認待ちの判断の確定）と /revert dc…（判断の登録・変更の取り消し）。AI は呼ばない。"""
-    label = "判断の確認" if kind == "confirm" else "判断の取り消し"
+    """/confirm dp…（確認待ちの判断の確定）、/revert dc…（判断の登録・変更の取り消し）、
+    /reject dp…（確認待ちの判断の却下）、/reject p…（長期状態の保留の却下）。AI は呼ばない。"""
+    label = DECISION_LABELS[kind]
     try:
         if kind == "confirm":
             started = session.start_decision_confirmation(target_id)
+        elif kind == "reject":
+            started = session.start_decision_rejection(target_id)
+        elif kind == "dismiss":
+            started = session.start_pending_dismissal(target_id)
         else:
             started = session.start_decision_revert(target_id)
-    except DecisionError as e:
+    except (DecisionError, ConfirmationError) as e:
         output_fn(f"[{label}] {e}")
         return
     try:
@@ -225,8 +249,8 @@ def run_decision_operation(session, kind, target_id, output_fn):
 
 
 def report_decision(result, output_fn):
-    """判断の確認・取り消しの y/N の結果を表示する。"""
-    label = "判断の確認" if result.kind == "confirm" else "判断の取り消し"
+    """判断の確認・取り消し・却下、保留の却下の y/N の結果を表示する。"""
+    label = DECISION_LABELS[result.kind]
     for warning in result.warnings:
         output_fn(f"[警告] {warning}")
     if result.status == CONFIRMATION_APPLIED:
@@ -236,12 +260,23 @@ def report_decision(result, output_fn):
                 f"[判断] {event['target_decision_id']} を{decision_memory.OPERATION_LABELS[event['operation']]}しました"
                 f"（{event['change_id']}、{result.target_id} を確定。/revert {event['change_id']} で取り消せます）"
             )
+        elif result.kind == "reject":
+            output_fn(f"[判断] 確認待ち {result.target_id} を却下しました（{event['reject_id']}。判断は変えていません）")
+        elif result.kind == "dismiss":
+            output_fn(f"[長期保留] {result.target_id} を却下しました（現在の値は変えていません）")
         else:
             output_fn(f"[判断] {event['change_id']} を取り消しました（{event['revert_id']}）")
     elif result.status == CONFIRMATION_DECLINED:
         if result.kind == "confirm":
-            # n は確認の中断で、提案の却下ではない（却下の操作はまだ無い）
-            output_fn(f"[{label}] 実行しませんでした。{result.target_id} は確認待ちのまま残ります（却下ではありません）")
+            # n は確認の中断で、提案の却下ではない（却下は /reject）
+            output_fn(
+                f"[{label}] 実行しませんでした。{result.target_id} は確認待ちのまま残ります"
+                f"（却下ではありません。却下するには /reject {result.target_id}）"
+            )
+        elif result.kind == "reject":
+            output_fn(f"[{label}] 却下しませんでした。{result.target_id} は確認待ちのまま残ります")
+        elif result.kind == "dismiss":
+            output_fn(f"[{label}] 却下しませんでした。{result.target_id} は保留のまま残ります")
         else:
             output_fn(f"[{label}] 取り消しませんでした。{result.target_id} はそのままです")
     else:
@@ -345,10 +380,29 @@ def format_decision_proposals(session):
         operation = decision_memory.OPERATION_LABELS[proposal["operation"]]
         lines.append(f"[判断保留] {proposal['proposal_id']} {proposal['target_decision_id']} の{operation} 発言: {proposal.get('evidence')}")
         if problem:
-            lines.append(f"[判断保留]   確認できません: {problem}")
+            lines.append(f"[判断保留]   確認できません: {problem}{reject_hint(session, proposal['proposal_id'])}")
         else:
-            lines.append(f"[判断保留]   /confirm {proposal['proposal_id']} で確認できます（{proposal.get('hold_reason')}）")
+            lines.append(
+                f"[判断保留]   /confirm {proposal['proposal_id']} で確認できます（{proposal.get('hold_reason')}）"
+                f"{reject_hint(session, proposal['proposal_id'])}"
+            )
     return lines
+
+
+def reject_hint(session, target_id):
+    """却下の案内（一次記憶のイベントを使うセッションだけ）。"""
+    return f"。却下するには /reject {target_id}" if getattr(session, "event_log", None) is not None else ""
+
+
+def hidden_pending_lines(session):
+    """このセッションで扱わない保留の件数。別のプロジェクトの保留の中身は示さない（無いこととは区別する）。"""
+    hidden = session.hidden_pending_count()
+    if not hidden:
+        return []
+    return [
+        f"[長期保留] このセッションで扱わない未解決の保留が {hidden} 件あります"
+        "（別のプロジェクトの保留か、所属を確かめられない保留です。無いわけではありません）"
+    ]
 
 
 def format_decision_revert_overview(session):
@@ -470,7 +524,7 @@ def report_confirmation(result, output_fn):
 def format_pending_overview(session):
     overview = session.pending_overview()
     if not overview:
-        return ["[長期保留] 未解決の保留はありません"]
+        return ["[長期保留] 未解決の保留はありません", *hidden_pending_lines(session)]
     lines = []
     for pending, problem, attempts, last in overview:
         key = pending["target_key"] or pending["proposed_key"]
@@ -483,10 +537,10 @@ def format_pending_overview(session):
         lines.append(line)
         history = f"これまでの確認 {attempts}回" + (f"、前回の判断: {last}" if last else "")
         if problem:
-            lines.append(f"[長期保留]   確認できません: {problem}（{history}）")
+            lines.append(f"[長期保留]   確認できません: {problem}（{history}）{reject_hint(session, pending['id'])}")
         else:
-            lines.append(f"[長期保留]   /confirm {pending['id']} で確認できます（{history}）")
-    return lines
+            lines.append(f"[長期保留]   /confirm {pending['id']} で確認できます（{history}）{reject_hint(session, pending['id'])}")
+    return lines + hidden_pending_lines(session)
 
 
 def format_pending_details(session, pending_id):
@@ -593,6 +647,9 @@ def format_status_summary(status):
         if omitted:
             text += f"（省略 {omitted}）"
         parts.append(f"{STATUS_LABELS[scope]}: {text}")
+    if status.get("withheld"):
+        parts.append("完全性を確かめられず、渡さなかった層: " + ", ".join(
+            f"{item['layer']}（{item['state']}）" for item in status["withheld"]))
     return " / ".join(parts)
 
 
@@ -603,6 +660,8 @@ def notable_status(status):
     """
     if not status:
         return False
+    if status.get("withheld"):
+        return True
     if status["search"] in ("failed", "retry_failed"):
         return True
     if (status.get("attribute_list") or {}).get("result") == "not_provided":
@@ -688,6 +747,10 @@ def normal_turn(session, user_text, output_fn, recorded=False):
         output_fn(f"[エラー] {e}")
         return
     except HistoryError as e:
+        if getattr(e, "reply", None) is None:
+            # MVP22: 発言を記録できなかったので、回答 AI を呼んでいない
+            output_fn(f"[エラー] {e}（発言を記録できないため、回答を求めませんでした）")
+            return
         # 応答は得られているので表示し、保存できなかったことを伝える
         output_fn(f"\nAI> {e.reply}")
         output_fn(f"[エラー] {e}")
@@ -889,7 +952,217 @@ def working_memory_scope_lines(session):
     return []
 
 
-def main():
+REPAIR_COMMAND = "repair-mirrors"
+BIND_COMMAND = "bind-mirrors"
+USAGE = (f"使い方: ai-context-memory [{REPAIR_COMMAND} | {BIND_COMMAND}] [--apply --plan <計画の指紋>]\n"
+         "  引数なし: 対話を始める\n"
+         f"  {REPAIR_COMMAND}: 写しの欠落を、一次記憶のイベントから修復する計画を表示する（何も書かない）\n"
+         f"  {BIND_COMMAND}: 保存先の構成を変えた後の、写し先の対応付けの計画を表示する（何も書かない）\n"
+         "  --apply --plan <計画の指紋>: 表示した計画を実行する（計画が変わっていれば、実行しない）")
+
+
+def _pending_recovery_lines(session):
+    pending = session.pending_recovery
+    parts = []
+    if pending.get("sessions"):
+        parts.append(f"終了の記録が無いセッションを閉じる {pending['sessions']} 件")
+    if pending.get("ledger"):
+        parts.append(f"台帳の書きかけの行の宣言 {pending['ledger']} 件")
+    for name, count in (pending.get("roll_forward") or {}).items():
+        parts.append(f"{name} の末尾への補完 {count} 件")
+    if pending.get("decision_tail"):
+        parts.append("判断の記憶の、書き込みが完了していない末尾の退避 1 件")
+    if not parts:
+        return []
+    return ["起動時の復旧が残っています（" + "・".join(parts) + "）。計画の表示では行っていません。"
+            "--apply のときは、先に復旧を行うので、計画が変わることがあります（変われば実行せず、新しい計画を表示します）。"]
+
+
+def _show_repair_plan(session, plans, output):
+    for plan in plans:
+        output(f"[修復の計画] {plan['label']}（{plan['path']}）: 一次記憶のイベントにあって、このファイルに無い記録 {len(plan['inserts'])} 件")
+        for insert in plan["inserts"]:
+            event = insert["event"]
+            where = f"{insert['line']} 行目へ入れる" if insert["line"] else "反映する"
+            output(f"  - {where}: {event['kind']}（イベント {event['event_id']}・セッション {event['session_id']}・"
+                   f"記録 {event['recorded_at']}）")
+        if plan["name"] != "pending":
+            if plan.get("after_problem"):
+                # 修復後のファイル全体を、起動時と同じ照合にかけた結果（修復の実行後の状態と同じ）
+                output("  修復後も、この層は検証済みの記憶になりません。欠けている記録は補いますが、次の問題が残るため、この層の"
+                       "確定の停止と、AI への入力からの除外は続きます（修復後の内容は、正常の基準にしません）: "
+                       f"{plan['after_check']['detail']}")
+            else:
+                output("  修復後の内容は、記録した時点の内容と一致します（完全性の基準で確かめました）。" if plan["verified"]
+                       else "  入れる位置は1つに決まりますが、完全性の基準より後ろの記録のため、基準では確かめていません。")
+    output("既存の行は変えず、順も変えません。修復前のファイルは、別名（.before-repair.…）で残します。")
+    output(f"計画の指紋: {session.plan_id(plans)}")
+
+
+def run_repair(session, apply, output=print, plan_id=None):
+    """写しの欠落を、一次記憶のイベントから修復する（利用者が明示して実行する。AI は呼ばない）。終了コードを返す。
+
+    apply が偽なら、計画（どのファイルの何行目に、どのイベントの記録を入れるか）と、計画の指紋を表示するだけで、何も書かない
+    （session は read_only で作る）。apply が真なら、いまの計画の指紋が plan_id と同じときだけ実行する（計画を表示した後に、
+    対象のファイルが変わった・消えた・空になったときは、実行しない）。途中で止まっていた修復があれば、結果を確かめて記録する。
+    """
+    if session.event_store is None:
+        output("この記憶ストアは、一次記憶のイベントをまだ使っていません（修復する対象がありません。何も書いていません）。")
+        return 0
+    try:
+        plans = session.mirror_repair_plan()
+    except primary.EventError as e:
+        output(f"[エラー] {e}")
+        if apply:
+            for line in session.close():
+                output(f"[警告] {line}")
+        return 1
+    if apply and session.open_repairs:
+        try:
+            for line in session.resolve_open_repairs():
+                output(f"[修復] {line}")
+        except primary.EventError as e:
+            output(f"[エラー] {e}")
+            return 1
+    if not plans:
+        output("修復する写しの欠落はありません（一次記憶のイベントにあって、対応付けられた従来のファイルに無い記録は、ありません）。")
+        for line in _pending_recovery_lines(session):
+            output(line)
+        if apply:
+            for line in session.close():
+                output(f"[警告] {line}")
+        blocked = session.write_blocked or session.decision_write_blocked
+        if blocked:
+            output(f"確定は止まったままです（この操作では直せない食い違いです）: {blocked}")
+            return 1
+        return 0
+    _show_repair_plan(session, plans, output)
+    if not apply:
+        for line in _pending_recovery_lines(session):
+            output(line)
+        output(f"実行するには、{REPAIR_COMMAND} --apply --plan {session.plan_id(plans)} で起動してください（今回は何も変更していません）。")
+        return 0
+    if plan_id != session.plan_id(plans):
+        output("[エラー] 指定した計画の指紋が、いまの計画と違います（計画を表示した後に、対象のファイルか、一次記憶が変わっています）。"
+               "実行していません。上の計画を確かめて、新しい指紋で実行してください。")
+        for line in session.close():
+            output(f"[警告] {line}")
+        return 1
+    try:
+        for line in session.repair_mirrors(plans):
+            output(f"[修復] {line}")
+    except primary.EventError as e:
+        output(f"[エラー] {e}")
+        for line in session.close():
+            output(f"[警告] {line}")
+        return 1
+    for line in session.close():
+        output(f"[警告] {line}")
+    remaining = [plan["label"] for plan in plans if plan.get("after_problem")]
+    if remaining:
+        output(f"修復しました。ただし、{'・'.join(remaining)}は、修復の後も検証済みの記憶ではありません（確定の停止と、AI への入力からの"
+               "除外は続きます。正常に終了した時点のバックアップから戻してください）。次の起動時に、一次記憶のイベントと照らし直します。")
+        return 1
+    output("修復しました。次の起動時に、一次記憶のイベントと照らし直します。")
+    return 0
+
+
+def run_bind(session, apply, output=print, plan_id=None):
+    """保存先の構成を変えた後、以前のセッションの写し先を、いまのファイルに対応付ける（利用者が明示して実行する）。終了コードを返す。
+
+    対応付けは、ファイルを変えない。次の起動から、対応付けたセッションのイベントも、いまのファイルと照らす。
+    """
+    if session.event_store is None:
+        output("この記憶ストアは、一次記憶のイベントをまだ使っていません（対応付ける対象がありません。何も書いていません）。")
+        return 0
+    try:
+        plans = session.mirror_bind_plan()
+    except primary.EventError as e:
+        output(f"[エラー] {e}")
+        return 1
+    if not plans:
+        output("対応付ける写し先はありません（すべてのセッションの写し先が、いまのファイルと対応しています）。")
+        if apply:
+            for line in session.close():
+                output(f"[警告] {line}")
+        return 0
+    labels = {primary.CHECK_OK: "記録した時点の内容が、そのまま残っています", primary.CHECK_UNRECORDED: "記録した時点の内容が残っています（その後に、記録の無い追記があります）",
+              primary.CHECK_NO_ANCHOR: "完全性の基準がありません（確かめられません）", primary.CHECK_LOST: "記録した時点より短い・無い（欠落）",
+              primary.CHECK_CHANGED: "記録した時点の内容と違います", primary.CHECK_UNREADABLE: "読めません",
+              primary.CHECK_UNVERIFIED: "内容を照合する基準がありません"}
+    for plan in plans:
+        output(f"[対応付けの計画] {plan['label']}（{plan['path']}）: 写し先を確かめられないセッション {plan['sessions']} 個・"
+               f"イベント {plan['events']} 件（うち、このファイルにある記録 {plan['present']} 件・無い記録 {plan['events'] - plan['present']} 件）")
+        output(f"  このファイルを、完全性の基準と照らした結果: {labels.get(plan['check'], plan['check'])}")
+    output("対応付けは、ファイルを変えません。対応付けた後、無い記録があれば、確定は止まったままになります（repair-mirrors で確かめて修復できます）。")
+    output("別の記憶のファイル（同じ記録の続きではないファイル）なら、対応付けないでください。")
+    output(f"計画の指紋: {session.plan_id(plans)}")
+    if not apply:
+        output(f"実行するには、{BIND_COMMAND} --apply --plan {session.plan_id(plans)} で起動してください（今回は何も変更していません）。")
+        return 0
+    if plan_id != session.plan_id(plans):
+        output("[エラー] 指定した計画の指紋が、いまの計画と違います。実行していません。上の計画を確かめて、新しい指紋で実行してください。")
+        for line in session.close():
+            output(f"[警告] {line}")
+        return 1
+    try:
+        for line in session.bind_mirrors(plans):
+            output(f"[対応付け] {line}")
+    except primary.EventError as e:
+        output(f"[エラー] {e}")
+        return 1
+    for line in session.close():
+        output(f"[警告] {line}")
+    output("対応付けました。次の起動時に、一次記憶のイベントと照らし直します。")
+    return 0
+
+
+def parse_arguments(argv):
+    """コマンドラインの引数を読む。None（対話）か、{"command", "apply", "plan"} を返す。読めなければ ValueError。"""
+    argv = list(argv)
+    if not argv:
+        return None
+    if argv[0] not in (REPAIR_COMMAND, BIND_COMMAND):
+        raise ValueError(f"知らないコマンドです: {argv[0]}")
+    command = {"command": argv[0], "apply": False, "plan": None}
+    rest = argv[1:]
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--apply":
+            command["apply"] = True
+        elif arg == "--plan" and rest:
+            command["plan"] = rest.pop(0)
+        else:
+            raise ValueError(f"知らない引数です: {arg}")
+    if command["apply"] != (command["plan"] is not None):
+        raise ValueError("--apply と --plan <計画の指紋> は、一緒に指定してください（計画を表示して確かめてから実行します）")
+    return command
+
+
+def entry():
+    """コマンドとしての入口（コマンドラインの引数を渡す）。"""
+    return main(sys.argv[1:])
+
+
+def main(argv=None):
+    """対話の CLI。argv が None なら、コマンドラインの引数（sys.argv）を読む（以前の入口 cli:main で起動しても、引数を無視しない）。
+
+    知らないコマンド・知らない引数では、対話を始めずに、使い方を表示して終了コード 2 を返す。
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        command = parse_arguments(argv)
+    except ValueError as e:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError, OSError):
+            pass
+        if argv in (["--help"], ["-h"]):
+            print(USAGE)
+            return 0
+        print(f"[エラー] {e}")
+        print(USAGE)
+        return 2
     # Windowsでパイプ/リダイレクト時にcp932へ落ちて日本語が化けるのを防ぐ。
     # utf-8-sigはPowerShellがパイプ入力の先頭に付けるBOMを取り除くため
     sys.stdin.reconfigure(encoding="utf-8-sig")
@@ -916,6 +1189,8 @@ def main():
     )
     memory_reverts_path = Path(os.environ.get("ACM_LONG_TERM_MEMORY_REVERTS_FILE") or DEFAULT_MEMORY_REVERTS_FILE)
     decision_path = Path(os.environ.get("ACM_DECISIONS_FILE") or DEFAULT_DECISIONS_FILE)
+    # MVP22: 一次記憶のイベントの保存先（既定は、会話原文と同じディレクトリの events/）
+    events_dir = Path(os.environ.get("ACM_EVENTS_DIR") or history_path.parent / DEFAULT_EVENTS_DIR_NAME)
     try:
         # 判断を記録・参照するプロジェクト。利用者が環境変数で指定し、AI には推測させない
         project = decision_memory.project_from_env(os.environ.get("ACM_PROJECT"))
@@ -935,10 +1210,18 @@ def main():
     include_unknown = (os.environ.get("ACM_INCLUDE_UNKNOWN_MEMORIES") or "").strip() == "1"
     # 同じファイルへ書き込む対話を、同時に2つ起動させない（判断 d007。同時に書くと、会話原文の行が黙って失われる）。
     # 起動時の復旧（確認・取り消しの片付け、判断のログの末尾の退避）もファイルを書くので、読み込みより前に取る
+    if command is not None and not command["apply"]:
+        # 計画の表示は、完全な読み取り専用：ロックのファイルも作らない（動いている対話があれば、計画は古くなりうる。
+        # 実行のときに、計画の指紋で確かめる）
+        return _main_session(
+            llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
+            memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
+            project, include_unknown, member_id, events_dir, command,
+        )
     writer_lock = WriterLock([
         history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
         memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
-        llm.call_log_path,
+        llm.call_log_path, events_dir / primary.STORE_FILE,
     ])
     try:
         writer_lock.acquire()
@@ -950,7 +1233,7 @@ def main():
         return _main_session(
             llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
             memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
-            project, include_unknown, member_id,
+            project, include_unknown, member_id, events_dir, command,
         )
     finally:
         writer_lock.release()
@@ -959,7 +1242,7 @@ def main():
 def _main_session(
     llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
     memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
-    project, include_unknown, member_id=None,
+    project, include_unknown, member_id=None, events_dir=None, command=None,
 ):
     """main の続き。書き込みのロックを持った状態で、記憶を読み込んで対話を始める。"""
     try:
@@ -978,8 +1261,10 @@ def _main_session(
             project,
             include_unknown_memories=include_unknown,
             member_id=member_id,
+            events_dir=events_dir,
+            read_only=command is not None and not command["apply"],
         )
-    except (MemoryStoreError, WorkingMemoryError, StructuredMemoryError) as e:
+    except (MemoryStoreError, WorkingMemoryError, StructuredMemoryError, primary.EventError) as e:
         print(f"[エラー] {e}")
         return 1
     if session.memories:
@@ -999,13 +1284,20 @@ def _main_session(
             print(f"長期保留を読み込みました（未解決 {unresolved}件、解決済み {resolved}件）。")
         else:
             print(f"長期保留を読み込みました（{unresolved}件）。")
+        for line in hidden_pending_lines(session):
+            print(line)
     for message in session.startup_messages:
         print(f"[復旧] {message}")
+    if command is not None:
+        runner = run_repair if command["command"] == REPAIR_COMMAND else run_bind
+        return runner(session, command["apply"], plan_id=command["plan"])
     print(f"判断の記憶のプロジェクト: {project if project is not None else '未指定（ACM_PROJECT で指定できます）'}")
     if session.decision_problem:
         print(f"[警告] 判断の記憶を読み込めません。このセッションでは判断を記録しません: {session.decision_problem}")
     print(f"メンバー: {member_id if member_id is not None else '未設定（ACM_MEMBER_ID で設定できます）'}")
-    if count_items(session.working_memory):
+    if "working_memory" in session.withheld:
+        print("作業記憶は、完全性を確かめられないため、回答 AI へ渡しません。")
+    elif count_items(session.working_memory):
         print(f"作業記憶を読み込みました（{count_items(session.working_memory)}項目）。")
     for line in working_memory_scope_lines(session):
         print(line)

@@ -28,6 +28,7 @@
   発言に無ければ null。発言日時や登録日時を、現実に判断が有効になった日時として扱わない
 """
 
+import hashlib
 import json
 import os
 import re
@@ -44,7 +45,10 @@ STATUS_ENDED = "ended"  # 終了した
 STATUS_SUPERSEDED = "superseded"  # 別の判断に置き換えられた
 STATUS_CORRECTED = "corrected"  # 誤りだったと訂正された
 STATUS_REVERTED = "reverted"  # 登録そのものが /revert で取り消された
-STATUSES = (STATUS_ACTIVE, STATUS_PENDING, STATUS_ENDED, STATUS_SUPERSEDED, STATUS_CORRECTED, STATUS_REVERTED)
+# MVP22: 置き換え・訂正の確認待ちが却下された（/reject）。確認待ちだった新しい判断は、有効にならないまま閉じる
+STATUS_REJECTED = "rejected"
+STATUSES = (STATUS_ACTIVE, STATUS_PENDING, STATUS_ENDED, STATUS_SUPERSEDED, STATUS_CORRECTED, STATUS_REVERTED,
+            STATUS_REJECTED)
 PAST_STATUSES = (STATUS_ENDED, STATUS_SUPERSEDED, STATUS_CORRECTED)
 STATUS_LABELS = {
     STATUS_ACTIVE: "有効",
@@ -53,6 +57,7 @@ STATUS_LABELS = {
     STATUS_SUPERSEDED: "置き換え済み",
     STATUS_CORRECTED: "訂正済み",
     STATUS_REVERTED: "登録取り消し",
+    STATUS_REJECTED: "却下",
 }
 
 # AI が提案する操作
@@ -71,17 +76,23 @@ EVENT_ADD = "add"  # 判断の登録（status は active か pending）
 EVENT_CHANGE = "change"  # 終了・置き換え・訂正の実行（mode が auto なら自動、confirmed なら確認で実行）
 EVENT_PROPOSE = "propose"  # 終了・置き換え・訂正の確認待ちを作った
 EVENT_REVERT = "revert"  # 登録・変更の取り消し
-EVENTS = (EVENT_ADD, EVENT_CHANGE, EVENT_PROPOSE, EVENT_REVERT)
+# MVP22: 確認待ち（終了・置き換え・訂正の提案）の却下。利用者が /reject で y を答えたときだけ書く。
+# **このイベントのあるログは、MVP21 以前のコードでは読めない**（知らない種類のイベントは、ログ全体を読めないものにする）
+EVENT_REJECT = "reject"
+EVENTS = (EVENT_ADD, EVENT_CHANGE, EVENT_PROPOSE, EVENT_REVERT, EVENT_REJECT)
+LEGACY_EVENTS = (EVENT_ADD, EVENT_CHANGE, EVENT_PROPOSE, EVENT_REVERT)  # MVP21 以前のコードが読める種類
 MODE_AUTO = "auto"
 MODE_CONFIRMED = "confirmed"
 
 PROPOSAL_OPEN = "open"
 PROPOSAL_RESOLVED = "resolved"
+PROPOSAL_REJECTED = "rejected"  # MVP22: 却下された（確定しない。対象の判断は有効のまま）
 
 DECISION_ID_PATTERN = re.compile(r"d\d+")
 CHANGE_ID_PATTERN = re.compile(r"dc\d+")
 PROPOSAL_ID_PATTERN = re.compile(r"dp\d+")
 REVERT_ID_PATTERN = re.compile(r"dr\d+")
+REJECT_ID_PATTERN = re.compile(r"dj\d+")
 
 # 回答AI・抽出AIへ渡す上限
 MAX_ACTIVE_DECISIONS = 20  # 現在有効な判断
@@ -157,7 +168,7 @@ def read_log(path):
     try:
         raw = Path(path).read_bytes()
     except FileNotFoundError:
-        return {"events": [], "transactions": 0, "incomplete_tail": None, "complete_size": 0}
+        return {"events": [], "records": [], "transactions": 0, "incomplete_tail": None, "complete_size": 0}
     except OSError as e:
         raise DecisionError(f"判断の記憶を読み込めませんでした: {path} ({e})") from e
     return parse_log(raw, path)
@@ -175,6 +186,7 @@ def parse_log(raw, path):
     except UnicodeDecodeError as e:
         raise DecisionError(f"判断の記憶を読み込めませんでした: {path} ({e})") from e
     events = []
+    records = []
     transactions = 0
     for number, line in enumerate(text.split("\n"), start=1):
         if not line.strip():
@@ -192,9 +204,11 @@ def parse_log(raw, path):
         ):
             raise DecisionError(f"判断の記憶の形式が不正です: {path} ({number} 行目)")
         events.extend(record["events"])
+        records.append(record)
         transactions += 1
     return {
         "events": events,
+        "records": records,  # 行ごとの内容（MVP22。行に付けた一次記憶のイベントの ID を確かめるため）
         "transactions": transactions,
         "incomplete_tail": tail if tail.strip() else None,
         "complete_size": complete_size,
@@ -242,6 +256,7 @@ def replay(events):
     proposals = {}
     changes = {}
     reverts = {}
+    rejections = {}
     for event in events:
         kind = event["event"]
         if kind == EVENT_ADD:
@@ -262,6 +277,7 @@ def replay(events):
                 "target_sources": list(event.get("target_sources") or []),
                 "utterance": event.get("utterance"),
                 "utterance_id": event.get("utterance_id"),
+                "gid": event.get("gid"),  # MVP22: 作ったイベントから決まる ID（統合しても変わらない）。以前の記録には無い
                 "related": list(event.get("related") or []),
                 "uttered_at": event.get("uttered_at"),
                 "recorded_at": event.get("timestamp"),
@@ -322,6 +338,22 @@ def replay(events):
                 proposal["status"] = PROPOSAL_RESOLVED
                 proposal["resolved_by"] = event.get("change_id")
             _record_change(changes, event)
+        elif kind == EVENT_REJECT:
+            _require(REJECT_ID_PATTERN.fullmatch(str(event.get("reject_id"))), "却下の ID")
+            _require(event["reject_id"] not in rejections, f"却下 {event.get('reject_id')} が重複")
+            proposal = proposals.get(event.get("proposal_id"))
+            _require(proposal is not None and proposal["status"] == PROPOSAL_OPEN, "却下した確認待ち")
+            proposal["status"] = PROPOSAL_REJECTED
+            proposal["resolved_by"] = event["reject_id"]
+            if proposal.get("new_decision_id"):
+                # 置き換え・訂正の新しい判断は、有効にならないまま閉じる。対象の判断は有効のまま変えない
+                new = decisions.get(proposal["new_decision_id"])
+                _require(new is not None and new["status"] == STATUS_PENDING, "却下する新しい判断の状態")
+                new["status"] = STATUS_REJECTED
+                new["updated_at"] = event.get("timestamp")
+                new["last_change"] = event["reject_id"]
+                new["change_ids"].append(event["reject_id"])
+            rejections[event["reject_id"]] = event
         else:  # revert
             _require(REVERT_ID_PATTERN.fullmatch(str(event.get("revert_id"))), "取り消しの ID")
             _require(event["revert_id"] not in reverts, f"取り消し {event.get('revert_id')} が重複")
@@ -344,7 +376,8 @@ def replay(events):
                 proposals[change["proposal_id"]]["resolved_by"] = None
             change["reverted_by"] = event["revert_id"]
             reverts[event["revert_id"]] = event
-    return {"decisions": decisions, "proposals": proposals, "changes": changes, "reverts": reverts}
+    return {"decisions": decisions, "proposals": proposals, "changes": changes, "reverts": reverts,
+            "rejections": rejections}
 
 
 def _record_change(changes, event):
@@ -363,9 +396,17 @@ def _next_id(prefix, existing):
     return f"{prefix}{max(numbers, default=0) + 1:03d}"
 
 
-def append_events(path, events):
-    """1つの発言・操作から生じたイベントを、1行（改行まで書けて完了）にまとめて追記する。"""
-    text = json.dumps({"format": LOG_FORMAT, "events": list(events)}, ensure_ascii=False) + "\n"
+def log_line(events, extra=None):
+    """判断のログの1行（改行つき）。append_events が書く行と同じ形（写しの修復でも使う）。"""
+    return json.dumps({"format": LOG_FORMAT, "events": list(events), **(extra or {})}, ensure_ascii=False) + "\n"
+
+
+def append_events(path, events, extra=None):
+    """1つの発言・操作から生じたイベントを、1行（改行まで書けて完了）にまとめて追記する。
+
+    extra（MVP22）は、行に足す項目（一次記憶のイベントの ID など）。読み込みは format と events だけを使う。
+    """
+    text = log_line(events, extra)
     try:
         append_text(path, text)
     except PartialWriteError:
@@ -432,6 +473,76 @@ def _touched(change):
     if change["event"] == EVENT_ADD:
         return [change["decision_id"]]
     return [i for i in (change.get("target_decision_id"), change.get("new_decision_id")) if i]
+
+
+def uses_reject(events):
+    """判断のイベントに却下があるか（あるログは、MVP21 以前のコードでは読めない）。"""
+    return any(e.get("event") == EVENT_REJECT for e in events)
+
+
+def plan_rejection(state, proposal_id, approval_input, presented, timestamp):
+    """確認待ちを却下するイベントを作る。却下できなければ DecisionError。対象の判断は変えない。"""
+    proposal = state["proposals"].get(proposal_id)
+    if proposal is None:
+        raise DecisionError(f"{proposal_id} という確認待ちの判断はありません")
+    if proposal["status"] != PROPOSAL_OPEN:
+        raise DecisionError(f"{proposal_id} は既に確定・却下されています")
+    return {
+        "event": EVENT_REJECT,
+        "reject_id": _next_id("dj", list(state.get("rejections", {}))),
+        "proposal_id": proposal_id,
+        "operation": proposal["operation"],
+        "target_decision_id": proposal["target_decision_id"],
+        "new_decision_id": proposal.get("new_decision_id"),
+        "project": proposal.get("project"),
+        "presented": presented,
+        "approval_input": approval_input,
+        "timestamp": timestamp,
+    }
+
+
+def describe_rejection(state, proposal):
+    """却下の確認で表示する内容。"""
+    target = state["decisions"].get(proposal["target_decision_id"])
+    lines = [f"発言（全文）: {proposal.get('utterance') or proposal.get('evidence')}"]
+    operation = OPERATION_LABELS[proposal["operation"]]
+    action = f"確認待ち {proposal['proposal_id']}（判断 {proposal['target_decision_id']} の{operation}）を却下します"
+    if target is not None:
+        action += f"。判断 {target['id']}「{target['statement']}」は{STATUS_LABELS.get(target['status'], '不明')}のまま変えません"
+    if proposal.get("new_decision_id"):
+        new = state["decisions"][proposal["new_decision_id"]]
+        action += f"。確認待ちの新しい判断 {new['id']}「{new['statement']}」は、有効にしないまま閉じます"
+    lines.append(f"実行する内容: {action}（発言と提案の記録は残ります。却下は取り消せません。必要なら、あらためて述べてください）")
+    return lines
+
+
+def decision_version(decision):
+    """判断の内容の版（内容のハッシュ）。終了・置き換え・訂正・却下が「どの内容の判断を指したか」を残すために使う。"""
+    content = [decision.get("project"), decision.get("statement"), decision.get("reason"), list(decision.get("targets") or [])]
+    data = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:32]
+
+
+def annotate_shared_ids(events, state, source_event_id):
+    """追記する前の判断のイベントに、統合しても変わらない ID（gid）と、対象の判断の版を足す（MVP22。項目の追加だけ）。
+
+    gid は、根拠の発言の一次記憶のイベントの ID と、その発言から登録した判断の番号から決める
+    （同じ発言をもう一度処理しても同じ ID になる）。記憶ストアの中の ID（d001 など）は、これまでどおり使う。
+    source_event_id が無ければ gid は付けない（推測で作らない）。
+    """
+    added = 0
+    for event in events:
+        if event.get("event") == EVENT_ADD:
+            if source_event_id:
+                key = json.dumps([source_event_id, "decision", added], separators=(",", ":"))
+                event["gid"] = "dec-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+            added += 1
+        target = state["decisions"].get(event.get("target_decision_id")) if event.get("target_decision_id") else None
+        if target is not None:
+            event["target_version"] = decision_version(target)
+            if target.get("gid"):
+                event["target_gid"] = target["gid"]
+    return events
 
 
 def plan_revert(state, change_id, revert_id, timestamp):

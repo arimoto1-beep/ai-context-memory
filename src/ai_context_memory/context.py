@@ -39,6 +39,17 @@ FAILED_STATES = (STORE_MISSING, UNAVAILABLE, PROJECT_UNKNOWN)
 
 NOT_ABSENCE = "これは「守るべき方針が無い」という意味ではありません。"
 
+# MVP22：この取得は、判断のログ（従来のファイル）だけを読む。一次記憶のイベントと、記憶層の完全性の基準との照合は行わない
+# （本格的な統合は MVP23 の課題。docs/mvp-22.md の 14）。retrieval（complete など）は、取得の範囲を示すもので、記録の内容の
+# 整合性を示すものではないことを、取得の結果に明記する（開発 AI が、complete を「記録が正しい」と読まないように）
+INTEGRITY = {
+    "checked": False,
+    "detail": ("この結果は判断のログ（従来のファイル）だけを読んだもので、一次記憶のイベントとの照合と、"
+               "記憶層の完全性の基準との照合をしていません。retrieval の complete は、このファイルから読めた有効な判断をすべて示したという"
+               "意味（取得の範囲）で、判断のログに欠落・書き換え・記録の無い追記が無いこと（記録の内容の整合性）を保証しません。"
+               "対話の CLI が判断の記憶を「検証できない」として回答 AI へ渡していない場合も、この結果には現れません。"),
+}
+
 # 出力の上限（件数は decisions.select_for_prompt の上限をそのまま使う）
 MAX_FIELD_CHARS = 200  # 内容・理由・根拠の発言など、1つの項目の文字数
 MAX_UTTERANCE_CHARS = 300  # 確認待ちの発言の全文
@@ -371,6 +382,7 @@ def load_context(store, project_value, repo=None, now=None):
         "replaced_by_active": [brief(d) for d in predecessors],
         "past_total": len(past),
         "repo_check": repo_check(repo, list({d["id"]: d for d in active + predecessors + past}.values())),
+        "integrity": dict(INTEGRITY),
     }
 
 
@@ -384,7 +396,8 @@ def _read_for_project(store, project_value, now):
     if problem:
         return _failed(project, problem, detail, snapshot), None, project
     retrieval = COMPLETE if dm.project_decisions(state, project) else NO_RECORDS
-    return {"retrieval": retrieval, "outcome": "obtained", "project": project, "snapshot": snapshot}, state, project
+    return ({"retrieval": retrieval, "outcome": "obtained", "project": project, "snapshot": snapshot,
+             "integrity": dict(INTEGRITY)}, state, project)
 
 
 def show_decision(store, project_value, decision_id, now=None):
