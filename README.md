@@ -31,6 +31,8 @@ ai-context-memory bind-mirrors                                   # 保存先の�
 ai-context-memory bind-mirrors --apply --plan <計画の指紋>        # 対応付ける（ファイルは変えない。欠けている記録があれば、確定は止まったまま）
 ```
 
+**MVP22 の後の追加（D1、2026-12-22 に実装、2026-12-25 に完了）**：開発AIとの会話ログの取り込み `acm-devlog`（[使い方](#開発aiとの会話ログの取り込みacm-devlog)）。
+
 ## MVP21（記憶の所属管理とメンバー ID の基盤）
 
 複数のメンバーの記憶を Git で共有する機能（MVP23 以降）の前提として、記憶が「誰の・どのプロジェクトの・共有してよいものか」を扱う基盤です（2026-12-18 に実装・評価、2026-12-19 に最終レビューと修正）。**共有の機能そのものはまだ無い。プロジェクトの分離も完了していない**（分けたのは従来の記憶・判断・作業記憶で、長期状態・保留・確認・属性一覧は別のプロジェクトのセッションに渡る）。 設計・評価・残る課題は [docs/mvp-21.md](docs/mvp-21.md)、今後の順序（MVP22〜27）と利用者の決定事項は [docs/roadmap.md](docs/roadmap.md) の 1.3・2 にあります。
@@ -558,6 +560,32 @@ acm-intake ...                                                                  
 <store>/reflections.jsonl                         反映の記録（単一の確定処理だけが書く）
 <store>/processor.lock                            確定処理のロック（OS のロック。異常終了で外れる）
 ```
+
+## 開発AIとの会話ログの取り込み（acm-devlog）
+
+D1（MVP23 の前の段階。2026-12-25 に完了）。開発AI（Claude Code）との会話ログから、利用者の発言と AI の文を、原文のまま一次記憶として保存します。AI を呼びません。元のログは読むだけで、記憶ストアには書きません。目的・判断の抽出はまだありません（[docs/devlog-import.md](docs/devlog-import.md)）。
+
+```powershell
+$env:ACM_DEVLOG_DIR = "D:\acm-devlog"                      # 保存先（必須。--store でも指定できる）
+acm-devlog scan <ログのフォルダ>                            # 種類ごとの件数を示す（何も書かない）
+acm-devlog import <ログのフォルダ> --apply                  # 取り込む（再実行してよい。増えた分だけが入る）
+acm-devlog status                                          # セッションの一覧
+acm-devlog show <セッション ID> --final-only                # 発言を順に示す（AI の文は最後の回答だけ）
+acm-devlog verify                                          # 点検（読み取りだけ）
+python -m ai_context_memory.devlog ...                     # pip install -e . をやり直していないとき
+```
+
+- ログのフォルダは、`<セッション ID>.jsonl` が並ぶ場所です（`%USERPROFILE%\.claude\projects\<プロジェクト>`、またはその写し）
+- 対象は `<保存先>/projects.json` に書きます。書いていないフォルダの会話は取り込みません。プロジェクトを増やすときは行を足します
+
+```json
+{"format": 1, "projects": [{"path": "D:\\work\\sample", "project": "sample"}]}
+```
+
+- 同じ発言 ID で内容が違うとき、以前読んだ部分が変わっていたときは、そのセッションに何も書かずに報告します
+- 保存先は、リポジトリ・記憶ストア・元のログのフォルダと、上下どちらにも重ならない場所にします。重なるとき・確かめられないときは、何も書かずに止まります
+- 会話の原文がそのまま残ります。保存先のアクセス権は利用者が設定してください（コマンドは設定しません）
+- 終了コード：0 = 問題なし、1 = 取り込めなかったもの・不整合がある、2 = 知らない種類の行など、確かめるべき点がある
 
 ## 開発AIとの読み取り連携（acm-context）
 
@@ -1498,9 +1526,10 @@ src/ai_context_memory/
   sources.py   会話原文の出典の項目（MVP19）: 付与、寛容な読み込み、本文の一致による根拠の候補の分類
   audit.py     acm-audit（MVP19）: AI を使わない読み取り専用の点検
   intake.py    acm-intake（MVP20）: 一次記憶の受付（1件1ファイルの排他的な作成、重複・食い違いの検出、反映の記録と確定処理のロック、点検）
+  devlog.py    acm-devlog（D1）: 開発AIとの会話ログの取り込み（行の分類、対応表、前後のつながり、セッションの情報の版、点検）
   locking.py   プロセス間の排他（MVP20）: OS のファイルロック。対話の CLI の起動時の書き込みロック、受付の確定処理のロック
   cli.py       対話ループ（入力・表示・終了・エラー表示）
   __main__.py  python -m ai_context_memory の入口
 tests/
-  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
+  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
 ```
