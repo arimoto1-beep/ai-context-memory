@@ -1086,14 +1086,17 @@ def _usage_record(result):
 
 
 class ClaudeCLI:
-    def __init__(self, model=None, call_log_path=None):
+    def __init__(self, model=None, call_log_path=None, effort=None, timeout=None):
         """call_log_path を渡すと、AI呼び出し1回ごとの記録（役割・入力文字数・usage・時間・成否）を JSONL で追記する。
 
         記録にはプロンプトや応答の本文、エラーの詳細（応答の本文を含みうる）を入れない。
         記録はメモリ上の calls にも残す。ファイルへ書けなくても呼び出しは止めず、call_log_error に理由を残す。
+        effort と timeout（秒）は、候補の作成（D2）が処理ごとに指定する。省略すると、これまでと同じ（CLI の既定・TIMEOUT_SECONDS）。
         """
         # 未指定ならClaude Code側の既定モデルを使う
         self.model = model or os.environ.get("ACM_MODEL")
+        self.effort = effort
+        self.timeout = timeout
         self.call_log_path = call_log_path
         self.call_log_error = None
         self.calls = []
@@ -1215,6 +1218,10 @@ class ClaudeCLI:
             ROLE_WORKING_MEMORY,
         )
 
+    def run_prompt(self, system_prompt, prompt, role):
+        """指示と入力の文字列を渡し、出力の文字列をそのまま返す（候補の作成。candidates.py）。解析と検証は呼び出し側で行う。"""
+        return self._run(system_prompt, prompt, role)
+
     def _record(self, record):
         """呼び出しの記録を残す。ファイルへ書けなくても例外にしない（会話を止めないため）。"""
         self.calls.append(record)
@@ -1274,6 +1281,9 @@ class ClaudeCLI:
         ]
         if self.model:
             command += ["--model", self.model]
+        if self.effort:
+            command += ["--effort", self.effort]
+        timeout = self.timeout or TIMEOUT_SECONDS
 
         env = {k: v for k, v in os.environ.items() if k not in API_BILLING_ENV_VARS}
 
@@ -1285,12 +1295,12 @@ class ClaudeCLI:
                 text=True,
                 encoding="utf-8",
                 env=env,
-                timeout=TIMEOUT_SECONDS,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
             record["error_kind"] = "timeout"
             raise LLMError(
-                f"claude コマンドが {TIMEOUT_SECONDS} 秒以内に応答しませんでした。"
+                f"claude コマンドが {timeout} 秒以内に応答しませんでした。"
             ) from e
         except OSError as e:
             record["error_kind"] = "launch_failed"

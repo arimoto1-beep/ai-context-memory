@@ -19,6 +19,7 @@ acm-audit = "ai_context_memory.audit:main"
 acm-intake = "ai_context_memory.intake:main"
 acm-events = "ai_context_memory.events:main"
 acm-devlog = "ai_context_memory.devlog:main"
+acm-candidates = "ai_context_memory.candidates:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

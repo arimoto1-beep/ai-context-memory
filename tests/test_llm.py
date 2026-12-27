@@ -419,3 +419,43 @@ def test_long_term_state_and_history_are_sent_before_retrieved_memories(fake_run
         "[user]",
         "前に好きだった果物は？",
     ]
+
+
+# --- 候補の作成（D2）のための入口と設定 ---
+
+
+def test_run_prompt_sends_both_texts_as_given_and_returns_the_output_as_is(fake_run):
+    fake_run.result = completed(result=' {"items": []}\n')
+    client = ClaudeCLI(model="model-x", effort="low", timeout=321)
+
+    assert client.run_prompt("指示", "入力\n[user]", "candidates_extract") == ' {"items": []}\n'
+    command = fake_run.command
+    assert command[command.index("--system-prompt") + 1] == "指示" and fake_run.kwargs["input"] == "入力\n[user]"
+    assert command[command.index("--model") + 1] == "model-x" and command[command.index("--effort") + 1] == "low"
+    assert command[command.index("--tools") + 1] == "" and "--safe-mode" in command and fake_run.kwargs["timeout"] == 321
+    assert client.calls[-1]["role"] == "candidates_extract" and client.calls[-1]["status"] == "ok"
+
+
+def test_effort_and_timeout_keep_the_defaults_when_omitted(fake_run):
+    ClaudeCLI().run_prompt("指示", "入力", "candidates_link")
+
+    assert "--effort" not in fake_run.command and "--model" not in fake_run.command
+    assert fake_run.kwargs["timeout"] == llm.TIMEOUT_SECONDS
+
+
+def test_run_prompt_never_passes_billing_env_vars(fake_run, monkeypatch):
+    for name in llm.API_BILLING_ENV_VARS:
+        monkeypatch.setenv(name, "SECRET-KEY")
+
+    ClaudeCLI(effort="high").run_prompt("指示", "入力", "candidates_extract")
+
+    assert not set(llm.API_BILLING_ENV_VARS) & set(fake_run.kwargs["env"]) and "SECRET-KEY" not in str(fake_run.kwargs["env"].values())
+
+
+def test_a_given_timeout_is_named_in_the_error(fake_run):
+    fake_run.result = subprocess.TimeoutExpired("claude", 5)
+    client = ClaudeCLI(timeout=5)
+
+    with pytest.raises(LLMError, match="5 秒以内"):
+        client.run_prompt("指示", "入力", "candidates_extract")
+    assert client.calls[-1]["error_kind"] == "timeout"

@@ -33,6 +33,8 @@ ai-context-memory bind-mirrors --apply --plan <計画の指紋>        # 対応�
 
 **MVP22 の後の追加（D1、2026-12-22 に実装、2026-12-25 に完了）**：開発AIとの会話ログの取り込み `acm-devlog`（[使い方](#開発aiとの会話ログの取り込みacm-devlog)）。
 
+**D2（2026-12-26 に実装、2026-12-28 に既知の制約つきで完了。実AI評価は2回とも不合格のままで、使うモデルは正式に決まっていない）**：取り込んだ会話から、判断と目的の候補を作る `acm-candidates`（[使い方](#会話からの候補の作成acm-candidates)）。
+
 ## MVP21（記憶の所属管理とメンバー ID の基盤）
 
 複数のメンバーの記憶を Git で共有する機能（MVP23 以降）の前提として、記憶が「誰の・どのプロジェクトの・共有してよいものか」を扱う基盤です（2026-12-18 に実装・評価、2026-12-19 に最終レビューと修正）。**共有の機能そのものはまだ無い。プロジェクトの分離も完了していない**（分けたのは従来の記憶・判断・作業記憶で、長期状態・保留・確認・属性一覧は別のプロジェクトのセッションに渡る）。 設計・評価・残る課題は [docs/mvp-21.md](docs/mvp-21.md)、今後の順序（MVP22〜27）と利用者の決定事項は [docs/roadmap.md](docs/roadmap.md) の 1.3・2 にあります。
@@ -563,7 +565,7 @@ acm-intake ...                                                                  
 
 ## 開発AIとの会話ログの取り込み（acm-devlog）
 
-D1（MVP23 の前の段階。2026-12-25 に完了）。開発AI（Claude Code）との会話ログから、利用者の発言と AI の文を、原文のまま一次記憶として保存します。AI を呼びません。元のログは読むだけで、記憶ストアには書きません。目的・判断の抽出はまだありません（[docs/devlog-import.md](docs/devlog-import.md)）。
+D1（MVP23 の前の段階。2026-12-25 に完了）。開発AI（Claude Code）との会話ログから、利用者の発言と AI の文を、原文のまま一次記憶として保存します。AI を呼びません。元のログは読むだけで、記憶ストアには書きません。目的・判断の抽出は、ここではしません（[docs/devlog-import.md](docs/devlog-import.md)。候補の作成は次の節）。
 
 ```powershell
 $env:ACM_DEVLOG_DIR = "D:\acm-devlog"                      # 保存先（必須。--store でも指定できる）
@@ -586,6 +588,36 @@ python -m ai_context_memory.devlog ...                     # pip install -e . �
 - 保存先は、リポジトリ・記憶ストア・元のログのフォルダと、上下どちらにも重ならない場所にします。重なるとき・確かめられないときは、何も書かずに止まります
 - 会話の原文がそのまま残ります。保存先のアクセス権は利用者が設定してください（コマンドは設定しません）
 - 終了コード：0 = 問題なし、1 = 取り込めなかったもの・不整合がある、2 = 知らない種類の行など、確かめるべき点がある
+
+## 会話からの候補の作成（acm-candidates）
+
+D2（2026-12-26 に実装、2026-12-28 に既知の制約つきで完了）。取り込んだ会話（D1）から、利用者の判断と目的について起きたこと（検討・保留・決定・変更・却下・取り消しなど）を、発言の引用つきの**候補**として書き出します。候補は記憶ストアの外に置き、承認済みの記憶とは混ぜません。**実AI評価（2026-12-26 に2回）では、合格の条件を満たしていません。** 使うときの制約と、分かっている弱点は [docs/candidates.md](docs/candidates.md) の 10章にあります。
+
+```powershell
+$env:ACM_CANDIDATES_DIR = "D:\acm-candidates"               # 候補の保存先（先に作っておく。--store でも指定できる）
+$env:ACM_DEVLOG_DIR = "D:\acm-devlog"                       # D1 の保存先（読むだけ）
+$env:ACM_DECISIONS_FILE = "D:\memory\decisions.jsonl"       # 判断のログ（読むだけ）
+$env:ACM_PROJECT = "sample"
+acm-candidates plan                                        # まだ読んでいない区間と、呼び出しの回数（AI は呼ばない）
+acm-candidates run --apply --max-calls 5                   # AI に読ませる（両方の指定が無ければ実行しない）
+acm-candidates list --state 検討中,保留                     # 一覧。--as-of 2026-12-19 で、その時点の状態
+acm-candidates show <ID>                                   # 1件の経緯・引用・以前の読み取り
+acm-candidates status                                      # 処理の進み具合と、落とした項目
+acm-candidates verify                                      # 点検（読み取りだけ）
+```
+
+- 処理ごとのモデル・effort・上限は、`<保存先>/candidates.config.json` に書きます。既定のモデルはありません
+- 引用を原文と一字一句で照らし、根拠を確かめられない項目は落として、理由を示します。順序・日時・状態の計算は Python が行います
+- 判断には、方針の性質（恒久的な設計方針・継続的な運用方針・現時点の技術選択・一時的な運用方針・その作業限り・不明）を付けます。根拠の引用を確かめられなければ「不明」にします。会話での状態とも、人の承認とも別のものです
+- 候補を承認する操作はありません。AI の読み取りには、いつも「未確認」と付けます
+- 登録済みの判断の状態は、判断のログだけで決まります。会話で変わったと読めたときは「変更の候補」として、その判断の下に示します
+- 検討中・保留の項目は、関係する決定があるだけでは「決まった」にせず、両方を示します
+- 会話で決定を「変更」したと読めても、前の決定は終わらせず、「終わったかは要確認」と示して、後の発言と並べます
+- 一覧の①〜④は、どれから確かめるかの案です。正しいか、承認したかは表しません。④にも、続く方針が残っていることがあります
+- 会話の「取り消し」「却下」「保留」は、候補の状態を変えます。AI が別の件を結び間違えたかもしれないので、元の文と、変えた発言の両方を残し、①〜④の段は下げません
+- 途中で止まっても、次の実行で残りだけを読みます。読み終えた所は、`--redo` を付けない限り読み直しません。会話が続いても、前に読んだ分はそのまま使えます
+- 1回に渡す量には上限があります。候補が増えて上限に達すると、一部を省かずに止まり、読み取った候補は残ります（[docs/candidates.md](docs/candidates.md) の 3.1）
+- AI の呼び出しは `claude -p` だけで、API キーは渡しません
 
 ## 開発AIとの読み取り連携（acm-context）
 
@@ -1527,9 +1559,10 @@ src/ai_context_memory/
   audit.py     acm-audit（MVP19）: AI を使わない読み取り専用の点検
   intake.py    acm-intake（MVP20）: 一次記憶の受付（1件1ファイルの排他的な作成、重複・食い違いの検出、反映の記録と確定処理のロック、点検）
   devlog.py    acm-devlog（D1）: 開発AIとの会話ログの取り込み（行の分類、対応表、前後のつながり、セッションの情報の版、点検）
+  candidates.py  acm-candidates（D2）: 会話からの判断・目的の候補の作成（区間、引用の照合、つなぎ、状態の計算、呼び出しの記録と再開、点検）
   locking.py   プロセス間の排他（MVP20）: OS のファイルロック。対話の CLI の起動時の書き込みロック、受付の確定処理のロック
   cli.py       対話ループ（入力・表示・終了・エラー表示）
   __main__.py  python -m ai_context_memory の入口
 tests/
-  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
+  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_candidates.py（D2） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
 ```
