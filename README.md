@@ -39,7 +39,7 @@ ai-context-memory bind-mirrors --apply --plan <計画の指紋>        # 対応�
 
 **D3 の段階2（2026-12-29 に実装）**：判断のログに、人の承認・方針の性質・目的・候補の出典を書けるようにし、開発AI へ渡す判断の 20 件の上限をなくしました。目的と判断の履歴 `acm-context history` も見られます。詳しくは [docs/ledger.md](docs/ledger.md) にあります。
 
-**D3 の段階3（2026-12-29 に実装。独立レビューは、まだ受けていない）**：会話から AI が読み取った候補を、人が確かめて承認し、判断のログに登録する、確認専用の起動 `ai-context-memory review`（[使い方](#候補の承認ai-context-memory-review)）。AI は呼びません。承認していない候補は登録されず、すべての候補を確かめる必要もありません（[docs/approval.md](docs/approval.md)）。
+**D3 の段階3（2026-12-29 に実装。独立レビューで見つかった重大な2件を、同じ日に直した）**：会話から AI が読み取った候補を、人が確かめて承認し、判断のログに登録する、確認専用の起動 `ai-context-memory review`（[使い方](#候補の承認ai-context-memory-review)）。AI は呼びません。承認していない候補は登録されず、すべての候補を確かめる必要もありません（[docs/approval.md](docs/approval.md)）。
 
 ## MVP21（記憶の所属管理とメンバー ID の基盤）
 
@@ -465,20 +465,22 @@ AI> 川崎の住まいも残っていますか？
 [確認] この質問への回答を入力してください（やめるには /cancel）
 
 あなた> いいえ、もうありません。
-[確認] 「川崎」を user.home_location の現在の値から外し、「名古屋」を現在の値として登録します（「川崎」は変更履歴に残ります）。実行しますか？（y/N）
+[確認] 「川崎」を user.home_location の現在の値から外し、「名古屋」を現在の値として登録します（「川崎」は変更履歴に残ります）。実行しますか？ 実行するなら、確認コード 4827 を入力してください（ほかの入力では、何も変わりません）
 
-あなた> y
+あなた> 4827
 [長期状態] user.home_location: 川崎 → 名古屋（確認 c001 で p001 を解決）
 ```
 
-確認で確定した変更は、`/revert` で一覧を表示し、`/revert c001` で取り消せます（`y` のときだけ実行）。
+**承認は、画面に出た確認コードで答えます。** 毎回違う4桁の数字で、ほかの入力では、何も変わりません。先に打っておいた文字や、まとめて貼り付けた行が、文面を見る前の承認にならないようにするためです（D3 の段階3。[docs/approval.md](docs/approval.md) 4章）。パイプなどで入力を渡すときは、これまでどおり `（y/N）` と表示し、`y` のときだけ実行します。この README と各段階の文書に「y/N」とあるところは、端末では、どれもこの確認コードになります。
+
+確認で確定した変更は、`/revert` で一覧を表示し、`/revert c001` で取り消せます（確認コードを入力したときだけ実行）。
 
 ```text
 あなた> /revert c001
 [取り消し] r001: 確認 c001 の取り消し
-[取り消し] 確認 c001（p001）による変更を取り消します。user.home_location を「名古屋」から、確認の前の値「川崎」（根拠の発言: 今は川崎に住んでいます。）に戻します。「名古屋」についての発言（今は名古屋に住んでいます。）は撤回されず、新しい保留 p002 として残ります。/confirm p002 で確認し直せます。元の確認の記録・会話原文・変更履歴は削除せず、取り消したことを変更履歴に追加します。実行しますか？（y/N）
+[取り消し] 確認 c001（p001）による変更を取り消します。user.home_location を「名古屋」から、確認の前の値「川崎」（根拠の発言: 今は川崎に住んでいます。）に戻します。「名古屋」についての発言（今は名古屋に住んでいます。）は撤回されず、新しい保留 p002 として残ります。/confirm p002 で確認し直せます。元の確認の記録・会話原文・変更履歴は削除せず、取り消したことを変更履歴に追加します。実行しますか？ 実行するなら、確認コード 7549 を入力してください（ほかの入力では、何も変わりません）
 
-あなた> y
+あなた> 7549
 [長期状態] user.home_location: 名古屋 → 川崎（r001 で確認 c001 を取り消し。p001 は reverted、発言は保留 p002 に戻しました）
 [取り消し] もう一度確認するには /confirm p002
 ```
@@ -644,7 +646,7 @@ ai-context-memory review
 | 操作 | すること |
 |---|---|
 | `/review`・`/review all` | 必ず見るもの。`all` なら、登録済みの判断に関係する決定と、結ばれなかった「変更」なども |
-| `/list`・`/list 言葉` | そのほかの候補、言葉で探す |
+| `/list`・`/list 言葉`・`/list 読み直し` | そのほかの候補、言葉で探す、前に承認したが内容か相手が変わったもの |
 | `/show 番号`・`/source 番号` | 経緯と根拠、元の発言の全文 |
 | `/approve 1 3 5` | 新しい判断・目的として登録する（10 件まで） |
 | `/approve 2 replace d001` | `d001` を置き換える（`correct` は訂正、`end` は終了。1件ずつ） |
@@ -653,12 +655,14 @@ ai-context-memory review
 | `/disapprove 4 6` | 「承認しない」と記録する（判断のログには書かない） |
 | `/revert`・`/confirm`・`/reject`・`/pending`・`/decisions` | 取り消し、確認待ちの変更、登録済みの判断の一覧 |
 
-- 登録する文と、元の発言（引用のある行の全体）、AI の案、関係しそうな登録済みの判断、注意を見せてから、`y/N` を待ちます。**`y` のほかは、何も変えません**
+- 登録する文と、元の発言（引用のある行の全体）、AI の案、関係しそうな登録済みの判断、注意を見せてから、答えを待ちます。**文面の最後に出る確認コード（毎回違う4桁の数字）を打ったときだけ、登録します。** ほかの入力では、何も変わりません
+- `/approve …` に続けて `y` などをまとめて貼り付けても、承認になりません。画面に出たコードを見て打ちます。ふつうの対話の承認も、端末で使うときは同じです
+- **承認は、そのとき見せた内容と、相手の判断にだけ効きます。** 候補を読み直して、文や、変える相手が変わったら、「未確認（前の承認とは違う）」として、もう一度見せます。前の登録は、そのまま残ります
 - 確かめない候補は、いつまでも「未確認」のまま残せます
-- `y` の後に、もう一度記録を読み直し、見せた文面と少しでも違えば、書きません
+- コードを受け取った後に、もう一度記録を読み直し、見せた文面と少しでも違えば、書きません
 - 登録済みの判断に関係すると読まれた候補は、置き換え・訂正・終了・別の判断として登録、のどれかを人が選ぶまで登録できません。同じ候補、同じ内容を、二重に登録することもできません
 - 登録も変更も、後から取り消せます。経緯は、判断のログに残ります
-- 端末から直接使います。端末での `y` は、本人が理解して承認したことを、機械的に保証するものではありません
+- 端末から直接使います（標準入力か標準出力が端末でなければ、始まりません）。確認コードの入力は、本人が理解して承認したことを、機械的に保証するものではありません
 
 ## 開発AIとの読み取り連携（acm-context）
 
@@ -1592,7 +1596,7 @@ src/ai_context_memory/
   memory.py    長期記憶ファイル（JSONL）の読み込みと追記、記憶候補の解析と検証
   search.py    検索プランの解析と検証、長期記憶・長期状態（現在値・保留・変更履歴）・作業記憶の変更履歴の文字列検索、回答に渡す保留の選択
   structured_memory.py  長期状態（subject / key / value）の現在値ファイル（JSON）の読み込みと保存、関係判断の解析（JSON の取り出しを含む）・検証、replace の条件の確認と保留への格下げ、変更履歴（JSONL）の追記と読み込み、保留ファイル（JSON）の読み込みと保存・重複の抑制
-  confirmation.py  保留の確認（MVP10）: 確認ログ、解決できるかの判定、AI の判断の検証、変更計画、冪等な実行と復旧
+  confirmation.py  保留の確認（MVP10）: 確認ログ、解決できるかの判定、AI の判断の検証、変更計画、冪等な実行と復旧。端末で承認するときの確認コード（D3 の段階3）
   revert.py    確定の取り消し（MVP11）: 取り消しログ、取り消せるかの判定、変更計画、冪等な実行と復旧
   working_memory.py  作業記憶ファイル（JSON）の読み込みと保存、候補（add / replace / remove）の解析・検証・反映、変更履歴（JSONL）の追記と読み込み
   decisions.py 判断の記憶（MVP16）: イベントログの読み込み（`parse_log`）・再構築・抽出の検証・確認・取り消し、登録に足した項目（承認・性質・目的・候補の出典。D3 の段階2）の検証
@@ -1609,5 +1613,5 @@ src/ai_context_memory/
   cli.py       対話ループ（入力・表示・終了・エラー表示）
   __main__.py  python -m ai_context_memory の入口
 tests/
-  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_candidates.py（D2、D3 の段階1） / test_ledger.py（D3 の段階2） / test_approval.py（D3 の段階3） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
+  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_candidates.py（D2、D3 の段階1） / test_ledger.py（D3 の段階2） / test_approval.py / test_approval_codes.py（D3 の段階3。pseudo_console.py は、Windows の本物の端末で動かすための道具） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
 ```

@@ -9,6 +9,8 @@
 
 import json
 import re
+import secrets
+import unicodedata
 from datetime import datetime
 
 from .memory import strip_code_fence
@@ -87,6 +89,8 @@ QUESTION_SOURCE_TEMPLATE = "template"  # Pythonの汎用の質問
 
 # replace の実行前の確認で、実行してよいとみなす入力。これ以外はすべて「実行しない」
 APPROVAL_INPUTS = ("y", "Y")
+YES_NO = "（y/N）"  # 承認を求める文面は、どれもこれで終わる。端末で使うときは、with_code が、確認コードの案内に替える
+RETRY = "確認コードと違う入力なので、実行しません。やり直すには、もう一度操作して、新しく出る確認コードを入力してください"
 
 CONFIRMATION_ID_PATTERN = re.compile(r"c\d+")
 PENDING_ID_PATTERN = re.compile(r"p\d+")
@@ -378,6 +382,42 @@ def _matches(item, expected):
     if expected is None:
         return item is None
     return item is not None and item["value"] == expected["value"] and item.get("updated_at") == expected["updated_at"]
+
+
+class Codes:
+    """承認を求める文面ごとの、4桁の確認コード。文面を見せる前に用意された入力で、承認が成立しないようにするため。
+
+    端末は、プログラムが読む前に打たれた文字を溜めておき、次の読み取りに渡す。y で答える形では、先に打った y や、まとめて貼り付けた行の中の
+    y が、まだ見せていない文面への承認になる。コードは、文面を作るたびに無作為に決め、1回の答えだけに使い、同じ起動では二度と出さない
+    （9,000 個を使い切るまで）。人が文面を読んだことを、保証するものではない。
+    """
+
+    def __init__(self):
+        self.left = []
+
+    def new(self):
+        self.left = self.left or [str(n) for n in range(1000, 10000)]
+        return self.left.pop(secrets.randbelow(len(self.left)))
+
+
+def with_code(text, code):
+    """（y/N）で終わる文面を、確認コードで答える文面にする。code が None なら、そのまま。"""
+    return text if code is None else f"{text.removesuffix(YES_NO)} 実行するなら、確認コード {code} を入力してください（ほかの入力では、何も変わりません）"
+
+
+def approves(text, code):
+    """承認の入力か。確認コードを見せたときは、そのコードだけ（全角で打った数字も、同じとみなす）。見せていないときは、y か Y。"""
+    return text.strip() in APPROVAL_INPUTS if code is None else _plain(text) == code
+
+
+def retry_notes(text, code):
+    """確認コードを見せたのに、承認のつもりらしい別の入力（y・違う数字・余分な文字のついたコード）だったときの案内。やめるつもりの入力には、何も出さない。"""
+    typed = _plain(text)
+    return [RETRY] if code is not None and (typed in APPROVAL_INPUTS or typed.isdigit() or code in typed) else []
+
+
+def _plain(text):
+    return unicodedata.normalize("NFKC", text).strip()
 
 
 def approval_prompt(plan):

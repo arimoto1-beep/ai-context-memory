@@ -17,7 +17,7 @@
 | 項目 | 中身 | 無いとき |
 |---|---|---|
 | `mode` | `confirmed`（人が文面を見て承認した）か `auto` | 対話での利用者の発言から登録した判断 |
-| `presented`・`approval_input` | 承認のときに見せた文面と、利用者の入力。`confirmed` では必須で、ほかでは書けない | 承認の操作の記録が無い |
+| `presented`・`approval_input` | 承認のときに見せた文面と、利用者の入力（端末では、文面と一緒に見せた確認コード。[approval.md](approval.md) 4）。`confirmed` では必須で、ほかでは書けない | 承認の操作の記録が無い |
 | `kind` | `decision`（判断）か `purpose`（目的） | 判断 |
 | `nature` | 方針の性質6つのどれか（[candidates.md](candidates.md) 6.4）。判断だけに付ける | 記録なし。`unknown`（決められなかった）とは別のもの |
 | `nature_basis` | 性質の根拠の引用。`nature` と `candidate` の両方があるときだけ書ける | 根拠の記録なし |
@@ -28,7 +28,7 @@
 
 ```json
 {"id": "<候補の ID>", "content_sha256": "<64桁>", "session_id": "<セッションの ID>", "utterance_id": "<元の発言の ID>",
- "kind": "decision", "event": "decide", "statement": "<AI が書いた元の文>",
+ "kind": "decision", "event": "decide", "statement": "<AI が書いた元の文>", "about": ["d001"],
  "evidence": [{"utterance_id": "<発言の ID>", "quote": "<利用者の言葉>", "start": 0, "end": 6}],
  "ai": [{"utterance_id": "<発言の ID>", "quote": "<AI の案>", "start": 3, "end": 9}]}
 ```
@@ -37,6 +37,7 @@
 - `start`・`end` は、D1 が保存した発言の本文の中の、文字の位置
 - 行の `evidence`（根拠の発言）は、`candidate.evidence` の引用を改行でつないだものと同じでなければならない。行の `utterance_id` は、これまでどおり会話原文の発言の ID で、候補の元の発言は `candidate` の中に書く
 - 利用者が文を直して承認したときは、行の `statement` が直した文、`candidate.statement` が AI の元の文になる。両方が残る
+- `about` は、承認したときに AI がその候補を結んでいた、登録済みの判断の ID（段階3の独立レビューの後に足した。0個以上。無くてもよい）。後の読み取りで相手が変わったときに、前の承認を当てはめないために使う（[approval.md](approval.md) 6）。無い行は、変更の対象だけに結ばれていたものとして扱う
 - **新しい判断の無い変更（終了）では、確認待ちのイベント（`propose`）に、同じ形の `candidate` を書く**
 
 **形に合わない行があれば、ログの全体を「内容に矛盾がある」として読まない**（これまでと同じ扱い）。人の承認（`confirmed`）の無い行に、`candidate` か目的があるときも読まない。AI の読み取りが、承認を経ずに入った形だから。

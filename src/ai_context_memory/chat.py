@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 
 from . import events as primary
 from .confirmation import (
-    APPROVAL_INPUTS,
     CONFIRMATION_ID_PATTERN,
     EVENT_APPLIED,
     EVENT_APPROVAL,
@@ -30,6 +29,7 @@ from .confirmation import (
     ConfirmationError,
     append_confirmation,
     approval_prompt,
+    approves,
     choose_question,
     complete_plan,
     confirmation_ids,
@@ -43,7 +43,9 @@ from .confirmation import (
     progress,
     reconcile,
     resolution_problem,
+    retry_notes,
     snapshot,
+    with_code,
 )
 from . import decisions as decision_memory
 from .decisions import DecisionError
@@ -422,6 +424,8 @@ class ChatSession:
         self.awaiting_revert = None  # 変更内容の出力処理が正常に終わり、y/N を待っている
         # MVP23: 会話の候補を人が確かめる操作の窓口（approval.Desk）。確認専用の起動だけが渡す。無ければ、候補の承認はできない
         self.desk = None
+        # MVP23: 承認の確認コード（confirmation.Codes）。端末から使う起動だけが渡す。無ければ（パイプなどで渡した入力）、承認は y で答える
+        self.codes = None
         # 反映の途中で失敗して復旧できなかったときの理由。設定されている間は長期状態を書き換えない
         self.write_blocked = None
         self.turn = 0  # 入力のターンの番号（AI呼び出しの記録に付ける）
@@ -2137,14 +2141,15 @@ class ChatSession:
         elif outcome == OUTCOME_COEXIST:
             return self._commit(confirmation_id, pending_id, plan, result.warnings)
         elif outcome == OUTCOME_REPLACE:
-            prompt = approval_prompt(plan)
+            code = self._new_code()
+            prompt = with_code(approval_prompt(plan), code)
             error = self._save_conversation("assistant", prompt, confirmation_id, "approval_prompt")
             if error:
                 self.cancel_confirmation_quietly(waiting, f"変更内容の確認を会話原文に保存できませんでした: {error}")
                 result.status = CONFIRMATION_FAILED
                 result.reason = f"変更内容の確認を会話原文に保存できなかったため、実行しませんでした（{error}）"
                 return result
-            self.awaiting_approval = {**waiting, "prompt": prompt}
+            self.awaiting_approval = {**waiting, "prompt": prompt, "code": code}
             result.status = CONFIRMATION_AWAITING_APPROVAL
             result.plan = plan
             result.approval_prompt = prompt
@@ -2157,14 +2162,14 @@ class ChatSession:
             pass
 
     def approve(self, user_text):
-        """置換の実行前の y/N への入力を受け取り、ConfirmationResult を返す。y（Y）のときだけ実行する。
+        """置換の実行前の y/N（端末では確認コード）への入力を受け取り、ConfirmationResult を返す。承認の入力のときだけ実行する。
 
         承認した事実（表示した内容と入力）を確認ログへ書いてから実行する。変更計画は承認した時点の状態で作り直す。
         """
         waiting = self.awaiting_approval
         self.awaiting_approval = None
         confirmation_id, pending_id = waiting["confirmation_id"], waiting["pending_id"]
-        approved = user_text.strip() in APPROVAL_INPUTS
+        approved = approves(user_text, waiting["code"])
         error = self._save_conversation("user", user_text, confirmation_id, EVENT_APPROVAL)
         if error:
             # 承認の入力を残せなければ、approval を書かず、y でも実行しない（再起動後も承認として扱わない）
@@ -2175,7 +2180,7 @@ class ChatSession:
                 pending_id,
                 reason=f"承認の入力を会話原文に保存できなかったため、実行しませんでした（{error}）",
             )
-        warnings = []
+        warnings = [] if approved else retry_notes(user_text, waiting["code"])
         problem = self._fresh_problem(waiting) if approved else None
         try:
             self._log(
@@ -2433,10 +2438,10 @@ class ChatSession:
             except HistoryError as e:
                 raise RevertError(f"会話原文が読めないため、取り消せません（{e}）") from e
         revert_id = next_revert_id(self.reverts)
-        plan = self._plan_revert(revert_id, confirmation_id)
-        prompt = revert_prompt(plan)
+        plan, code = self._plan_revert(revert_id, confirmation_id), self._new_code()
+        prompt = with_code(revert_prompt(plan), code)
         self._revert_log(EVENT_PREPARED, revert_id, confirmation_id, plan=plan, prompt=prompt)
-        self.prepared_revert = {"revert_id": revert_id, "confirmation_id": confirmation_id, "prompt": prompt}
+        self.prepared_revert = {"revert_id": revert_id, "confirmation_id": confirmation_id, "prompt": prompt, "code": code}
         return {"revert_id": revert_id, "confirmation_id": confirmation_id, "plan": plan, "prompt": prompt}
 
     def mark_revert_presented(self, revert_id):
@@ -2481,15 +2486,15 @@ class ChatSession:
         return warnings
 
     def approve_revert(self, user_text):
-        """取り消しの y/N への入力を受け取り、RevertResult を返す。y（Y）のときだけ実行する。
+        """取り消しの y/N（端末では確認コード）への入力を受け取り、RevertResult を返す。承認の入力のときだけ実行する。
 
         入力は会話原文に保存できたときだけ使う（保存できなければ y でも実行しない）。
-        y なら、今の状態から計画を作り直し、表示した文面と同じ内容になるときだけ、承認を書いてから実行する。
+        承認なら、今の状態から計画を作り直し、表示した文面と同じ内容になるときだけ、承認を書いてから実行する。
         """
         waiting = self.awaiting_revert
         self.awaiting_revert = None
         revert_id, confirmation_id = waiting["revert_id"], waiting["confirmation_id"]
-        approved = user_text.strip() in APPROVAL_INPUTS
+        approved = approves(user_text, waiting["code"])
         error = self._append_conversation(
             {"role": "user", "content": user_text, "revert_id": revert_id, "revert_event": EVENT_APPROVAL}
         )
@@ -2511,14 +2516,14 @@ class ChatSession:
             except StructuredMemoryError as e:
                 problem = str(e)
             else:
-                if revert_prompt(plan) != waiting["prompt"]:
+                if with_code(revert_prompt(plan), waiting["code"]) != waiting["prompt"]:
                     problem = "変更内容を表示した後に状態が変わったため、表示した内容のとおりには取り消せません"
         try:
             self._revert_log(EVENT_APPROVAL, revert_id, confirmation_id, prompt=waiting["prompt"], input=user_text, approved=approved)
         except RevertError as e:
             return RevertResult(CONFIRMATION_FAILED, revert_id, confirmation_id, reason=str(e))
         if not approved:
-            return RevertResult(CONFIRMATION_DECLINED, revert_id, confirmation_id)
+            return RevertResult(CONFIRMATION_DECLINED, revert_id, confirmation_id, warnings=retry_notes(user_text, waiting["code"]))
         if problem:
             self._revert_log_quietly(EVENT_FAILED, waiting, warnings, error=problem)
             return RevertResult(CONFIRMATION_REJECTED, revert_id, confirmation_id, reason=problem, warnings=warnings)
@@ -3355,6 +3360,10 @@ class ChatSession:
         """
         return self._prepare_decision("confirm", proposal_id)
 
+    def _new_code(self):
+        """承認を求める文面の確認コード。端末から使う起動でなければ None（y で答える）。"""
+        return self.codes.new() if self.codes else None
+
     def start_decision_revert(self, change_id):
         """判断の登録・変更（dc…）の取り消しを始める。表示する文面を返す。"""
         return self._prepare_decision("revert", change_id)
@@ -3401,12 +3410,14 @@ class ChatSession:
                 raise DecisionError(f"{target_id} は取り消せません: {problem}")
             lines = [decision_memory.describe_revert(state, target_id)]
             prompt = "取り消しますか？（y/N）"
-        presented = "\n".join([*lines, prompt])
+        code = self._new_code()
+        prompt = with_code(prompt, code)
         self.prepared_decision = {
             "kind": kind,
             "target_id": target_id,
-            "presented": presented,
+            "presented": "\n".join([*lines, prompt]),
             "event_count": state["event_count"],
+            "code": code,
         }
         return {"lines": lines, "prompt": prompt}
 
@@ -3421,13 +3432,14 @@ class ChatSession:
         problem = self._decision_write_problem()
         if problem:
             raise DecisionError(problem)
-        prepared = self.desk.prepare(request)
+        prepared, code = self.desk.prepare(request), self._new_code()
+        prepared = prepared.with_code(code)
         self.prepared_decision = {"kind": prepared.kind, "target_id": prepared.name, "presented": prepared.presented,
-                                  "event_count": prepared.transactions, "request": request, "prepared": prepared}
+                                  "event_count": prepared.transactions, "request": request, "prepared": prepared, "code": code}
         return {"lines": prepared.lines, "prompt": prepared.prompt}
 
     def _approve_review(self, waiting, user_text):
-        """候補の承認などの y を受け取った後の実行。保存先から読み直して、見せたときと同じ内容のときだけ書く。"""
+        """候補の承認などの、承認の入力を受け取った後の実行。保存先から読み直して、見せたときと同じ内容のときだけ書く。"""
         kind, target_id, given = waiting["kind"], waiting["target_id"], user_text.strip()
 
         def stopped(status, reason):
@@ -3440,7 +3452,7 @@ class ChatSession:
         if state is None:
             return stopped(CONFIRMATION_FAILED, f"判断の記憶を読み込めません: {self.decision_problem}")
         try:
-            again = self.desk.prepare(waiting["request"])
+            again = self.desk.prepare(waiting["request"]).with_code(waiting["code"])
         except DecisionError as e:
             return stopped(CONFIRMATION_REJECTED, f"表示した後に、候補か判断の記憶が変わっています: {e}")
         if again != waiting["prepared"] or state["event_count"] != waiting["event_count"]:
@@ -3466,7 +3478,7 @@ class ChatSession:
         return DecisionResult(CONFIRMATION_APPLIED, kind, target_id, event=events[0], events=events)
 
     def start_decision_rejection(self, proposal_id):
-        """確認待ち（dp…）の却下を始める（MVP22）。表示する文面を返す。AI は呼ばない。利用者の y だけで実行する。"""
+        """確認待ち（dp…）の却下を始める（MVP22）。表示する文面を返す。AI は呼ばない。利用者の承認の入力だけで実行する。"""
         return self._prepare_decision("reject", proposal_id)
 
     def start_pending_dismissal(self, pending_id):
@@ -3500,9 +3512,10 @@ class ChatSession:
             raise ConfirmationError(str(e)) from e
         if first:
             lines.append(DISMISS_COMPAT_NOTICE)
-        prompt = "却下しますか？（y/N）"
+        code = self._new_code()
+        prompt = with_code("却下しますか？（y/N）", code)
         self.prepared_decision = {"kind": "dismiss", "target_id": pending_id, "presented": "\n".join([*lines, prompt]),
-                                  "event_count": None, "pending": dict(pending)}
+                                  "event_count": None, "pending": dict(pending), "code": code}
         return {"lines": lines, "prompt": prompt}
 
     def _apply_dismissal(self, pending_id, dismissed_at, event):
@@ -3522,7 +3535,7 @@ class ChatSession:
         self.memory_pending = updated
 
     def _approve_dismissal(self, waiting, user_text):
-        """保留の却下の y を受け取った後の実行。却下の記録（表示した文面・入力・保留の内容）を一次記憶へ先に書く。"""
+        """保留の却下の、承認の入力を受け取った後の実行。却下の記録（表示した文面・入力・保留の内容）を一次記憶へ先に書く。"""
         target_id = waiting["target_id"]
 
         def failed(status, reason):
@@ -3590,9 +3603,10 @@ class ChatSession:
         return []
 
     def approve_decision(self, user_text):
-        """y/N の入力を受け取り、y なら確認待ちを確定する、または登録・変更を取り消す。DecisionResult を返す。
+        """y/N（端末では確認コード）の入力を受け取り、承認なら確認待ちを確定する、または登録・変更を取り消す。DecisionResult を返す。
 
-        表示した後に判断の記憶が変わっていたら実行しない。入力は会話原文に残し、保存できなければ実行しない。
+        どの入力でも、答え待ちは1回で終わる（確認コードは、合っても違っても、もう使えない）。表示した後に判断の記憶が変わっていたら実行しない。
+        入力は会話原文に残し、保存できなければ実行しない。
         """
         waiting, self.awaiting_decision = self.awaiting_decision, None
         kind, target_id = waiting["kind"], waiting["target_id"]
@@ -3601,8 +3615,8 @@ class ChatSession:
         )
         if error:
             return DecisionResult(CONFIRMATION_FAILED, kind, target_id, reason=f"入力を会話原文へ保存できませんでした: {error}")
-        if user_text.strip() not in APPROVAL_INPUTS:
-            return DecisionResult(CONFIRMATION_DECLINED, kind, target_id)
+        if not approves(user_text, waiting["code"]):
+            return DecisionResult(CONFIRMATION_DECLINED, kind, target_id, warnings=retry_notes(user_text, waiting["code"]))
         if kind == "dismiss":
             return self._approve_dismissal(waiting, user_text)
         if kind in REVIEW_KINDS:

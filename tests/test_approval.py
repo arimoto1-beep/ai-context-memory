@@ -17,7 +17,7 @@ import pytest
 
 from ai_context_memory import approval as ap
 from ai_context_memory import approval_cli as ui
-from ai_context_memory import audit, chat, cli, context_cli, devlog, intake
+from ai_context_memory import audit, chat, cli, confirmation, context_cli, devlog, intake
 from ai_context_memory import candidates as cand
 from ai_context_memory import decisions as dm
 from ai_context_memory import events as primary
@@ -36,6 +36,14 @@ FILES = {"history_path": "conversation.jsonl", "memory_path": "memories.jsonl", 
 KEEP, ONE = "保存期間は30日とする。", "書き手は1つだけにする。"
 AIM, NINETY, STAY, BLUE = "過去の判断を忘れずに使えるようにする。", "保存期間を90日にする。", "書き手は当面1つのままにする。", "画面の色は青にする。"
 VOICE, STOP, FORM, TASK = "音声の入力は、次の版で検討する。", "画面の色を青にすることをやめる。", "記録の形式は、1行1件のファイルにする。", "この作業では、試験だけを行う。"
+
+
+OK = "（画面に出た確認コード）"  # Room.type に渡すと、人がするように、画面に最後に出た確認コードを読んで打つ
+
+
+def codes(text):
+    """画面に出た、確認コードの全部。"""
+    return re.findall(r"実行するなら、確認コード (\d{4}) を入力してください（ほかの入力では、何も変わりません）", text)
 
 
 def ai(n, words):
@@ -83,7 +91,10 @@ class Room(Place):
         return ap.Desk(self.store, self.devlog, self.decisions, PROJECT)
 
     def type(self, *inputs, code=0, session=None):
-        """画面を1回起動して、入力を順に打ち、表示の全部を返す。入力が関数なら、呼んでから、返った文字を打つ。尽きたら入力の終わり。"""
+        """画面を1回起動して、入力を順に打ち、表示の全部を返す。入力が関数なら、呼んでから、返った文字を打つ。尽きたら入力の終わり。
+
+        OK のほかは、画面を見ずに打つものなので、先に打った文字や、まとめて貼り付けた行と、同じ届き方になる。
+        """
         shown, waiting, session = [], iter(inputs), session or self.session()
 
         def type_(prompt):
@@ -91,6 +102,7 @@ class Room(Place):
             typed = typed() if callable(typed) and typed not in (EOFError, KeyboardInterrupt) else typed
             if typed in (EOFError, KeyboardInterrupt):
                 raise typed
+            typed = codes("\n".join(shown))[-1] if typed == OK else typed
             shown.append(prompt + typed)
             return typed
         assert ui.run_review(session, self.desk(), type_, shown.append) == code, "\n".join(shown)
@@ -103,8 +115,8 @@ class Room(Place):
         return found
 
     def approve(self, statement, *how):
-        """1件の承認に y と答えて、表示を返す。"""
-        return self.type(" ".join(["/approve", self.key(statement), *how]), "y")
+        """1件を承認して、表示を返す。"""
+        return self.type(" ".join(["/approve", self.key(statement), *how]), OK)
 
     def prepare(self, *statements, **request):
         return self.desk().prepare(ap.Request(ap.APPROVE, tuple(map(self.key, statements)), **request))
@@ -143,9 +155,10 @@ class Room(Place):
 
     def read_again(self, reads, links=()):
         """新しい版で、全部を読み直す。"""
-        self.configure(model="model-b")
-        code, text = self.run(Reader(reads, links), "--redo")
-        assert code in (0, 2), text
+        self.configure(model=f"model-{len(self.records())}")
+        reader = Reader(reads, links)
+        code, text = self.run(reader, "--redo")
+        assert code in (0, 2) and reader.count(cand.EXTRACT), text
         return self
 
 
@@ -218,11 +231,11 @@ def test_changes_linked_to_nothing_are_never_passed_over_in_silence(room):
     """必ず見るものを片付けても、結ばれなかった「変更」などが残っていれば、そう示す（利用者の条件。2026-12-29）。"""
     first = room.type()
     assert first.index("必ず見るものに入れていないもの") < first.index(LOOSE) < first.index("承認は /approve 番号")
-    shown = room.type(f"/disapprove {room.key(AIM)} {room.key(NINETY)}", "y").split("件を記録しました")[1]
+    shown = room.type(f"/disapprove {room.key(AIM)} {room.key(NINETY)}", OK).split("件を記録しました")[1]
     assert f"必ず見るものは、残り 0 発言です（/review）\n{LOOSE}（/review all）" in shown
-    shown = room.type(f"/approve {room.key(FORM)}", "y").split("[登録]")[1]
+    shown = room.type(f"/approve {room.key(FORM)}", OK).split("[登録]")[1]
     assert LOOSE in shown and "新しく入りました" not in shown
-    shown = room.type(f"/disapprove {room.key(STOP)}", "y").split("件を記録しました")[1]
+    shown = room.type(f"/disapprove {room.key(STOP)}", OK).split("件を記録しました")[1]
     assert "残り 0 発言です（/review）\n登録済みの判断に結ばれなかった「変更」「取り消し」「却下」は、0 件です" in shown and "[確認] ほかに" not in shown
     assert "は、0 件です\n\n承認は /approve 番号" in room.type()
 
@@ -230,7 +243,7 @@ def test_changes_linked_to_nothing_are_never_passed_over_in_silence(room):
 def test_a_change_that_loses_its_registered_decision_is_named(room):
     """登録を取り消すと、その判断への「取り消し」は、必ず見るものから、結ばれなかったものへ移る。黙って減ったように見せない。"""
     assert "[確認] 必ず見るものに、新しく入りました" in room.approve(BLUE) and STOP in room.must()
-    shown = room.type("/revert dc003", "y")
+    shown = room.type("/revert dc003", OK)
     assert STOP not in room.must() and re.search(rf"\[確認\] 結ばれなかった「変更」「取り消し」「却下」に、新しく入りました：\[\d+\] 取り消し .+「{STOP}」", shown)
     assert "必ず見るものは、残り 2 発言です（/review）\n" + LOOSE in shown and "必ず見るものに、新しく入りました" not in shown
 
@@ -253,9 +266,9 @@ def test_a_long_list_is_shown_page_by_page(room, monkeypatch):
 
 
 def test_the_numbers_stay_with_the_candidates_while_the_screen_is_open(room):
-    shown = room.type("/list", "/approve ３", "y", "/list 済", "/LIST", "/show 4", "/approve 9")
+    shown = room.type("/list", "/approve ３", OK, "/list 済", "/LIST", "/show 4", "/approve 9")
     assert f"[3] 決定・未確認 2026-12-18 09:10「{FORM}」" in shown and f"[4] 取り消し・未確認 2026-12-18 09:04「{BLUE}」" in shown
-    assert f"[3] 決定・承認済み（d003 の下） 2026-12-18 09:10「{FORM}」" in shown  # 登録しても、番号は変わらない。全角の番号でも選べる
+    assert f"[3] 決定・承認済み（d003 として登録） 2026-12-18 09:10「{FORM}」" in shown  # 登録しても、番号は変わらない。全角の番号でも選べる
     assert shown.count(f"[4] 取り消し・未確認 2026-12-18 09:04「{BLUE}」") == 2 and f"{room.key(BLUE)}\n" in shown.split("確認> /show 4")[1]
     assert "[できません] 番号 9 は、まだ表示していません" in shown
 
@@ -277,7 +290,7 @@ def test_what_is_registered_is_what_was_shown_with_its_source(room):
     shown = room.approve(FORM)
     for line in (f"判断 d003 として登録する内容\n  内容：「{FORM}」", "方針の性質：現時点の技術選択（AI の読み取り。根拠「記録の形式は1行1件のファイルに決めました」）",
                  "理由：「ツールで読みやすいからです」（利用者の発言の抜き出し）", "時期：記録なし", "元の読み取り（AI。人は未確認）",
-                 "原文：「記録の形式は1行1件のファイルに決めました。ツールで読みやすいからです」", "登録しますか？（y/N）",
+                 "原文：「記録の形式は1行1件のファイルに決めました。ツールで読みやすいからです」", "登録しますか？ 実行するなら、確認コード",
                  f"[登録] 判断 d003「{FORM}」。取り消すには /revert dc003"):
         assert line in shown
     assert room.log().startswith(before) and len(room.rows()) == 3  # 前からある行は、1バイトも変わらない
@@ -291,14 +304,14 @@ def test_what_is_registered_is_what_was_shown_with_its_source(room):
     source = kept["candidate"]
     assert (source["id"], source["content_sha256"], source["session_id"], source["utterance_id"]) == (
         event.id, cand.content_sha256(event), S1, event.utterance_id)
-    assert change["approval_input"] == "y" and change["mode"] == dm.MODE_CONFIRMED
+    assert codes(change["presented"]) == [change["approval_input"]] and change["mode"] == dm.MODE_CONFIRMED  # 見せたコードと、打ったコードの両方が残る
     assert change["presented"] in shown.replace("\n\n登録しますか", "\n登録しますか")  # 残した文面は、画面に出したものと同じ
     assert room.cli("verify")[0] == 0
 
 
 def test_the_source_can_be_checked_against_the_conversation(room):
     room.approve(NINETY, "replace", "d001")
-    room.type(f"/approve {room.key(FORM)} {room.key(TASK)}", "y", f"/approve {room.key(STAY)} end d002", "y", "/purpose 過去の判断を忘れないこと", "y")
+    room.type(f"/approve {room.key(FORM)} {room.key(TASK)}", OK, f"/approve {room.key(STAY)} end d002", OK, "/purpose 過去の判断を忘れないこと", OK)
     out = io.StringIO()
     code = audit.main(["--data-dir", str(room.decisions.parent), "--devlog", str(room.devlog), "--json"], out)
     report = json.loads(out.getvalue())
@@ -306,9 +319,9 @@ def test_the_source_can_be_checked_against_the_conversation(room):
 
 
 def test_every_text_of_a_batch_is_kept_with_its_own_registration(room):
-    shown = room.type(f"/approve {room.key(TASK)}、{room.key(FORM)}", "y")
+    shown = room.type(f"/approve {room.key(TASK)}、{room.key(FORM)}", OK)
     first, second = room.state()["changes"]["dc003"], room.state()["changes"]["dc004"]
-    assert "以上の 2 件を登録しますか？（y/N）" in shown and len(room.rows()) == 3  # 1回の承認は、1行にまとめて書く
+    assert "以上の 2 件を登録しますか？ 実行するなら、確認コード" in shown and len(room.rows()) == 3 and len(codes(shown)) == 1  # 1回の承認は、1行にまとめて書く
     assert room.status() == {"d001": "active", "d002": "active", "d003": "active", "d004": "active"}
     assert len({d.get("gid") for k, d in room.state()["decisions"].items() if k in ("d003", "d004")} - {None}) == 2
     assert first["presented"].startswith("1件目：判断 d003 として登録する内容") and FORM in first["presented"] and TASK not in first["presented"]
@@ -325,30 +338,31 @@ def test_the_approval_is_recorded_first_as_an_event_of_the_user(room):
     made, = [e for e in found if e["kind"] == primary.KIND_DECISION]
     said = {e["event_id"]: e for e in found}[made["refs"][0]["event_id"]]
     assert made["refs"][0]["rel"] == "approved_by" and made["actor"]["role"] == "user" and made["ext"]["basis"] == primary.BASIS_HUMAN_APPROVED
-    assert said["body"]["line"]["content"] == "y" and room.rows()[-1]["event_id"] == made["event_id"]
+    presented = room.state()["changes"]["dc003"]["presented"]
+    assert [said["body"]["line"]["content"]] == codes(presented) and room.rows()[-1]["event_id"] == made["event_id"]
     assert f"/approve {room.key(FORM)}" in [e["body"].get("text") for e in found]  # 登録を始めた操作も残る
     texts = [json.loads(line)["content"] for line in (room.decisions.parent / "conversation.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert texts == [room.state()["changes"]["dc003"]["presented"], "y"]  # 会話原文には、見せた文面と、その答え
+    assert texts == [presented, *codes(presented)]  # 会話原文には、見せた文面と、その答え
 
 
-def test_nothing_shown_before_the_y_is_kept_only_in_the_screen(room):
-    """見せる前に、書けることを確かめている。見せたものは、y の後の登録と同じ。"""
+def test_what_was_shown_is_what_is_written(room):
+    """見せる前に、書けることを確かめている。見せたものは、承認の後の登録と同じ。残す文面には、見せた確認コードも入る。"""
     made = room.prepare(NINETY, how=ap.REPLACE, target="d001")
-    (presented, events), = made.drafts
-    room.approve(NINETY, "replace", "d001")
+    shown = room.approve(NINETY, "replace", "d001")
     added = room.rows()[-1]["events"]
+    (presented, events), = made.with_code(*codes(shown)).drafts
     assert [{k: v for k, v in e.items() if k in made_ and k not in ("mode",)} for e, made_ in zip(added, events)] == [
         {k: v for k, v in e.items() if k != "mode"} for e in events] and len(added) == len(events) == 3
     assert presented == added[0]["presented"] == added[2]["presented"] and "presented" not in added[1]
 
 
-# --- y 以外では、何も変わらない ---
+# --- 画面に出た確認コード以外では、何も変わらない ---
 
 
 @pytest.fixture
 def waiting(room):
     """確認待ちの変更（dp001）・登録（dc005）・「承認しない」（rv0001）が1つずつある場所。"""
-    room.type(f"/approve {room.key(NINETY)} replace d001", "y", "/revert dc004", "y", f"/approve {room.key(FORM)}", "y", f"/disapprove {room.key(TASK)}", "y")
+    room.type(f"/approve {room.key(NINETY)} replace d001", OK, "/revert dc004", OK, f"/approve {room.key(FORM)}", OK, f"/disapprove {room.key(TASK)}", OK)
     assert room.status() == {"d001": "active", "d002": "active", "d003": "pending", "d004": "active"} and list(room.reviews()) == ["rv0001.json"]
     return room
 
@@ -358,16 +372,31 @@ def operations(room):
             f"/disapprove {room.key(BLUE)}", "/purpose 過去の判断を忘れないこと", "/confirm dp001", "/reject dp001", "/revert dc005", "/revert rv0001"]
 
 
-def test_only_y_changes_anything(waiting):
+@pytest.fixture
+def known(monkeypatch):
+    """出す確認コードを、決めたものにする。{コード: 何番目に出したか}"""
+    given = {}
+
+    def new(self):
+        given[str(4001 + len(given))] = len(given)
+        return str(4000 + len(given))
+    monkeypatch.setattr(confirmation.Codes, "new", new)
+    return given
+
+
+def test_only_the_code_changes_anything(waiting, known):
     before, reviews = waiting.log(), waiting.reviews()
     commands = operations(waiting)
-    answers = ["n", "", " ", "N", "yes", "はい", "ｙ", "y y", "/approve 1", "/confirm dp001", "1"]
-    pairs = [*((command, "n") for command in commands), *((commands[0], answer) for answer in answers)]
+    answers = ["n", "", " ", "N", "y", "Y", "ｙ", "yes", "はい", "y y", "/approve 1", "/confirm dp001", "1", "9999", "400", "４", "確認コード"]
+    pairs = [*((command, answer) for command in commands for answer in ("n", "y")), *((commands[0], answer) for answer in answers)]
+    pairs += [(commands[0], lambda form=form: form.format(list(known)[-1])) for form in ("y {0}", "{0}0", "{0} {0}", "確認コード {0}", "-{0}", "{0}.")]  # 正しいコードを含むだけの文字
+    pairs += [(commands[0], lambda: list(known)[-1][:3])]
     shown = waiting.type(*(text for pair in pairs for text in pair))
-    assert shown.count("（y/N）") == len(pairs) and "[できません]" not in shown
+    assert len(codes(shown)) == len(pairs) == len(known) and "（y/N）" not in shown and "[できません]" not in shown
     assert waiting.log() == before and waiting.reviews() == reviews
-    for command in commands[:1] + commands[4:5]:
-        assert waiting.type(command, " y ") and (waiting.log(), waiting.reviews()) != (before, reviews)  # y なら、書く
+    for number, command in enumerate(commands[:1] + commands[4:5]):
+        typed = (lambda: f"  {list(known)[-1]} ", lambda: list(known)[-1].translate({ord("0") + i: ord("０") + i for i in range(10)}))[number]  # 前後の空白と、全角の数字は、同じとみなす
+        assert waiting.type(command, typed) and (waiting.log(), waiting.reviews()) != (before, reviews)
         before, reviews = waiting.log(), waiting.reviews()
 
 
@@ -375,15 +404,21 @@ def test_leaving_instead_of_answering_changes_nothing(waiting):
     before, reviews = waiting.log(), waiting.reviews()
     commands = operations(waiting)
     for command, leave in [*((command, EOFError) for command in commands), (commands[0], KeyboardInterrupt), (commands[0], "exit"), (commands[4], "QUIT")]:
-        assert "終了しました）。何も変更していません" in waiting.type(command, leave), command
-    assert waiting.type("y")  # 次の起動の y は、前の文面への答えにならない
+        shown = waiting.type(command, leave)
+        assert "終了しました）。何も変更していません" in shown, command
+        assert "この起動では、文は受け取りません" in waiting.type(codes(shown)[-1])  # 次の起動に、前の文面のコードを打っても、答えにならない
     assert waiting.log() == before and waiting.reviews() == reviews
 
 
-def test_an_answer_belongs_to_one_text_only(room):
-    before = room.log()
-    shown = room.type(f"/approve {room.key(FORM)}", "n", "y", f"/approve {room.key(FORM)}", "", "Y")
-    assert room.log() == before and "実行しませんでした。何も変わっていません（候補は未確認のままです）" in shown and "[中止]" in shown
+def test_a_code_belongs_to_one_text_only(room, known):
+    """答えた後のコードは、合っていても違っていても、もう使えない。同じ操作をやり直しても、別のコードになる。"""
+    before, command = room.log(), f"/approve {room.key(FORM)}"
+    shown = room.type(command, "n", "4001", command, "4001", command, "", "4003", command, "y", "4004", "4001")
+    assert codes(shown) == ["4001", "4002", "4003", "4004"] and room.log() == before
+    assert shown.count("実行しませんでした。何も変わっていません（候補は未確認のままです）") == 3 and "[中止]" in shown
+    assert shown.count("この起動では、文は受け取りません") == 4  # 答え待ちでないときの数字は、ただの文
+    shown = room.type(command, "4005", command.replace(room.key(FORM), room.key(BLUE)), "4005")
+    assert room.verdicts() == {FORM: cand.APPROVED} and codes(shown) == ["4005", "4006"]  # 承認に使ったコードも、次の文面には使えない
 
 
 def test_a_text_that_could_not_be_shown_is_not_answered(room):
@@ -405,7 +440,7 @@ def test_a_text_that_could_not_be_shown_is_not_answered(room):
     ("replace", "置き換え", "superseded", "d001 を置き換えますか？"), ("correct", "訂正", "corrected", "d001 を訂正しますか？"), ("end", "終了", "ended", "d001 を終了しますか？")])
 def test_a_change_is_made_with_one_answer_and_can_be_taken_back(room, how, word, status, text):
     before, kept = room.log(), room.state()["decisions"]["d001"]
-    shown = room.type(f"/approve {room.key(NINETY)} {word} D001", "y")
+    shown = room.type(f"/approve {room.key(NINETY)} {word} D001", OK)
     assert text in shown and f"いまの判断：d001（有効）「{KEEP}」" in shown and "内容・理由・根拠は記録に残ります" in shown and "新しい判断は登録しません" in shown or how != "end"
     after = room.state()["decisions"]
     new = {} if how == "end" else {"d003": "active"}
@@ -416,12 +451,12 @@ def test_a_change_is_made_with_one_answer_and_can_be_taken_back(room, how, word,
         assert (after["d003"]["supersedes"], after["d001"]["superseded_by"]) == ("d001", "d003")
     assert room.must() == {AIM: ["purpose"]} and room.cli("verify")[0] == 0
     change = room.rows()[-1]["events"][-1]["change_id"]
-    shown = room.type(f"/revert {change}", "y")
+    shown = room.type(f"/revert {change}", OK)
     assert "dp001 は、確認待ちに戻りました。やめるには /reject dp001" in shown
     back, moved = room.state()["decisions"]["d001"], ("updated_at", "change_ids", "last_change")
     assert {k: v for k, v in back.items() if k not in moved} == {k: v for k, v in kept.items() if k not in moved}
     assert room.verdicts() == {NINETY: cand.WAITING} and room.must() == {AIM: ["purpose"], NINETY: ["registered"]}
-    room.type("/reject dp001", "y")
+    room.type("/reject dp001", OK)
     assert room.status() == {"d001": "active", "d002": "active", **{k: "rejected" for k in new}} and room.verdicts() == {}
     room.approve(NINETY, how, "d001")  # もう一度、承認できる
     assert room.status()["d001"] == status and room.verdicts() == {NINETY: cand.APPROVED} and room.cli("verify")[0] == 0
@@ -430,9 +465,9 @@ def test_a_change_is_made_with_one_answer_and_can_be_taken_back(room, how, word,
 def test_a_change_taken_back_can_be_confirmed_again(room):
     room.approve(NINETY, "replace", "d001")
     assert "確定を取り消したので" not in room.cli("list")[1]
-    room.type("/revert dc004", "y")
+    room.type("/revert dc004", OK)
     assert "確定を取り消したので、確認待ち（dp001）" in room.cli("list")[1]  # 登録済みの判断の下に示す候補が、承認済みに見えないように
-    shown = room.type(f"/approve {room.key(NINETY)} replace d001", f"/disapprove {room.key(NINETY)}", "/pending", "/confirm dp001", "y")
+    shown = room.type(f"/approve {room.key(NINETY)} replace d001", f"/disapprove {room.key(NINETY)}", "/pending", "/confirm dp001", OK)
     assert shown.count("確認待ちです（dp001）。もう一度確定するには /confirm dp001、やめるには /reject dp001") == 2
     assert "発言の抜き出し（全文は、取り込んだ会話にあります）: 推奨どおり承認します" in shown and "発言（全文）" not in shown
     assert room.status() == {"d001": "superseded", "d002": "active", "d003": "active"} and room.verdicts() == {NINETY: cand.APPROVED}
@@ -484,7 +519,7 @@ def test_what_cannot_be_approved_is_refused_with_a_reason_before_anything_is_sho
     shown = room.type(*(f"/approve {rest.format(**names)}" for rest in REFUSED))
     parts = shown.split("確認> /approve")[1:]
     for (rest, why), part in zip(REFUSED.items(), parts, strict=True):
-        assert "[できません]" in part and why in part and "y/N" not in part, (rest, part)
+        assert "[できません]" in part and why in part and not codes(part), (rest, part)
     assert changed(room, before) == {"memory/events/store.json"}  # 断った操作は、記録にも残さない
 
 
@@ -503,8 +538,8 @@ def test_the_same_candidate_is_approved_only_once(room):
     room.approve(FORM)
     before = room.log()
     shown = room.type(*(f"/approve {room.key(FORM)} {how}" for how in ("", "add", "end d003", "replace d001")), f"/disapprove {room.key(FORM)}")
-    assert shown.count("は、承認済みです（d003）。やり直すなら、先に /revert") == 5 and room.log() == before
-    room.type("/revert dc003", "y")
+    assert shown.count("は、承認済みです（d003 として登録）。やり直すなら、先に /revert") == 5 and room.log() == before
+    room.type("/revert dc003", OK)
     assert room.verdicts() == {} and room.status()["d003"] == "reverted"
     room.approve(FORM)  # 登録を取り消したら、また選べる
     assert room.verdicts() == {FORM: cand.APPROVED} and room.status()["d004"] == "active"
@@ -531,7 +566,7 @@ def test_a_batch_is_checked_as_if_approved_one_by_one(room):
     shown = room.type(f"/approve {keys['form']} {keys['stay']}", f"/approve {keys['move']} {keys['sound']} {keys['form']}")
     assert shown.count(f"一緒に選んだ候補 {keys['form']} と同じ件か、それを変える・やめるものと読まれているため、まとめては承認できません") == 2
     assert room.log() == before
-    shown = room.type(f"/approve {keys['form']} {keys['sound']}", "y", f"/approve {keys['move']}", f"/approve {keys['move']} replace d003", "y")
+    shown = room.type(f"/approve {keys['form']} {keys['sound']}", OK, f"/approve {keys['move']}", f"/approve {keys['move']} replace d003", OK)
     assert "[確認] 必ず見るものに、新しく入りました" in shown and "登録済みの d003 への「変更」と読まれています" in shown  # 先に1件を登録すると、変更だと分かる
     assert room.status() == {"d001": "active", "d002": "active", "d003": "superseded", "d004": "active", "d005": "active"}
 
@@ -542,7 +577,7 @@ def test_similar_registered_decisions_are_shown_but_not_decided(room):
     first, second = room.key("保存期間は45日とする。"), room.key("保存期間は60日とする。")
     shown = room.type(f"/approve {first} {second}")
     assert shown.count("d001（有効）「保存期間は30日とする。」：文が近い") == 2 and "d003（一緒に登録するもの）「保存期間は45日とする。」：文が近い" in shown
-    assert "以上の 2 件を登録しますか？（y/N）" in shown  # 似ているだけでは、止めない。人が決める
+    assert "以上の 2 件を登録しますか？ 実行するなら、確認コード" in shown  # 似ているだけでは、止めない。人が決める
 
 
 # --- 見せた後に変わっていたら、実行しない ---
@@ -553,16 +588,16 @@ def test_an_approval_holds_only_for_what_was_shown(room):
 
     def disapproved():  # 別の画面で「承認しない」とされた
         cand.save_review(room.store, PROJECT, cand.DISAPPROVE, [{**ap.source_of(room.book().events[form]), "around": []}])
-        return "y"
+        return OK
 
     def withdrawn():  # 「やめる」という、その後の発言が読まれた
         room.more(S2, "2026-12-19T00:00", ["記録の形式の件はやめます"], {"記録の形式の件はやめます": [{"event": "withdraw", "statement": "その形式をやめる。"}]},
                   [("その形式をやめる", "1行1件のファイル", "same")])
-        return "y"
+        return OK
 
     def read_again():
         room.read_again(reads)
-        return "y"
+        return OK
     before = room.log()
     for change, why in ((disapproved, "もう一度、内容を確かめてください"), (withdrawn, "もう一度、内容を確かめてください"), (read_again, "いまは使っていない読み取りです")):
         shown = room.type(f"/approve {form}", change)
@@ -573,7 +608,7 @@ def test_an_approval_holds_only_for_what_was_shown(room):
 def test_what_has_nothing_to_do_with_the_text_does_not_stop_it(room):
     def grown():
         room.more(S2, "2026-12-19T00:00", ["通知の音は鳴らしません"], {"通知の音は鳴らしません": [{"statement": "通知の音は、鳴らさない。"}]})
-        return "y"
+        return OK
     room.type(f"/approve {room.key(FORM)}", grown)
     assert room.verdicts() == {FORM: cand.APPROVED}
 
@@ -585,7 +620,7 @@ def test_nothing_is_written_when_the_records_cannot_be_trusted_anymore(room, los
             room.decide("ほかから足された判断", number=3)
         else:
             shutil.rmtree(room.devlog)
-        return "y"
+        return OK
     shown = room.type(f"/approve {room.key(FORM)}", changed_outside)
     assert "[候補の承認] 実行しませんでした：表示した後に" in shown and FORM not in room.log().decode("utf-8")
 
@@ -624,7 +659,7 @@ def test_an_approval_killed_before_the_event_is_written_leaves_nothing(room, mon
     with monkeypatch.context() as patched:
         patched.setattr(session, "_append_decisions", raises(Killed()))
         with pytest.raises(Killed):
-            room.type(f"/approve {room.key(FORM)}", "y", session=session)
+            room.type(f"/approve {room.key(FORM)}", OK, session=session)
     assert room.type() and room.log() == before and room.verdicts() == {}
 
 
@@ -632,7 +667,7 @@ def test_a_failed_write_is_told_and_stops_further_writing(room, monkeypatch):
     before, session = room.log(), room.session()
     with monkeypatch.context() as patched:
         patched.setattr(dm, "append_events", raises(DecisionError("書けません")))
-        shown = room.type(f"/approve {room.key(FORM)}", "y", f"/approve {room.key(BLUE)}", session=session)
+        shown = room.type(f"/approve {room.key(FORM)}", OK, f"/approve {room.key(BLUE)}", session=session)
     assert "[候補の承認] 書き込みに失敗しました：判断の記憶へ記録を写せませんでした（一次記憶には記録済みで、次の起動時に補います）" in shown
     assert "[できません] 判断の記憶の書き込みを停止しています" in shown and room.log() == before
     assert room.type() and room.verdicts() == {FORM: cand.APPROVED}
@@ -641,7 +676,7 @@ def test_a_failed_write_is_told_and_stops_further_writing(room, monkeypatch):
 def test_an_interruption_while_writing_ends_the_screen(room, monkeypatch):
     with monkeypatch.context() as patched:
         patched.setattr(dm, "append_events", raises(KeyboardInterrupt()))
-        shown = room.type(f"/approve {room.key(FORM)}", "y", code=1)
+        shown = room.type(f"/approve {room.key(FORM)}", OK, code=1)
     assert shown.endswith("[中断] 途中で止めました。書いたかどうかは、次に起動したときに確かめてください（/decisions・/revert）")
     assert room.type() and room.verdicts() == {FORM: cand.APPROVED}
 
@@ -651,8 +686,74 @@ def test_the_first_approval_makes_the_ledger(room):
     room.decisions.unlink()
     shown = room.type()
     assert "[確認] 判断のログは、まだありません。場所が違うときは、承認しないで終了し" in shown and "登録済み 0 件" in shown and not room.decisions.exists()
-    room.type(f"/approve {form}", "y")
+    room.type(f"/approve {form}", OK)
     assert room.status() == {"d001": "active"} and room.verdicts() == {FORM: cand.APPROVED}
+
+
+# --- 文面が出る前に用意された入力 ---
+
+
+ASKED = ["/approve {ninety} replace d001", "/approve {form}", "/disapprove {form}", "/purpose 過去の判断を忘れないこと", "/confirm dp001", "/reject dp001", "/revert dc001", "/revert rv0001"]
+
+
+@pytest.mark.parametrize("command", ASKED)
+def test_nothing_prepared_before_the_text_is_an_answer(room, command):
+    """先に打っておいた文字や、まとめて貼り付けた行では、承認にならない。画面に出た確認コードを見て打ったときだけ、書く。"""
+    room.type(f"/approve {room.key(STAY)} end d002", OK, "/revert dc003", OK, f"/disapprove {room.key(TASK)}", OK)  # dp001 と rv0001 を作る
+    command = command.format(ninety=room.key(NINETY), form=room.key(FORM))
+    before, kept = room.log(), room.reviews()
+    for prepared in (["y"], ["Y", "y"], [" y "], ["", "y"], ["はい", "y", "exit"], ["1", "2", "3"]):
+        shown = room.type(command, *prepared, command, *prepared)
+        assert room.log() == before and room.reviews() == kept, prepared
+        assert len(codes(shown)) == (1 if "exit" in prepared else 2)
+    shown = room.type(command, "y")
+    assert f"[確認] {confirmation.RETRY}" in shown or f"[警告] {confirmation.RETRY}" in shown  # y では承認にならないことと、やり直し方を示す
+    assert confirmation.RETRY not in room.type(command, "n", command, "")
+    assert room.log() == before and room.reviews() == kept
+    room.type(command, OK)
+    assert (room.log(), room.reviews()) != (before, kept)
+
+
+def test_the_code_comes_last_after_the_whole_text(room):
+    """文面の全部を出した後の、最後の行にコードがあり、そのすぐ後で答えを待つ。"""
+    shown = room.type(f"/approve {room.key(NINETY)} replace d001", "n")
+    text, answer = shown.split("\n\n確認> n\n")
+    assert text.split("\n")[-1] == f"d001 を置き換えますか？ 実行するなら、確認コード {codes(shown)[0]} を入力してください（ほかの入力では、何も変わりません）"
+    assert "実行しませんでした" in answer and "確認コード" not in answer
+
+
+@pytest.mark.parametrize("command", ["/confirm dp001", "/reject dp001", "/revert dc001"])
+def test_the_ordinary_chat_at_a_terminal_asks_for_the_code_too(room, command):
+    room.type(f"/approve {room.key(STAY)} end d002", OK, "/revert dc003", OK)
+    before = room.log()
+
+    def talk(*inputs, at_terminal=True):
+        shown, inputs, session = [], iter(inputs), room.session()
+
+        def type_(prompt):
+            typed = next(inputs, None)
+            if typed is None:
+                raise EOFError
+            return codes("\n".join(shown))[-1] if typed == OK else typed
+        session.codes = confirmation.Codes() if at_terminal else None
+        cli.run(session, type_, shown.append)
+        assert session.llm.asked == []
+        return "\n".join(shown)
+    shown = talk(command, "y")
+    assert room.log() == before and len(codes(shown)) == 1 and "（y/N）" not in shown and f"[警告] {confirmation.RETRY}" in shown
+    shown = talk(command, "n", at_terminal=False)
+    assert room.log() == before and codes(shown) == [] and "（y/N）" in shown
+    shown = talk(command, OK)
+    change = room.rows()[-1]["events"][-1] if "events" in room.rows()[-1] else room.rows()[-1]
+    assert room.log() != before and codes(change["presented"]) == codes(shown) == [change["approval_input"]]
+
+
+def test_a_chat_that_is_not_at_a_terminal_is_answered_with_y(room):
+    """パイプなどで渡した入力（決まった操作を順に流す使い方）は、これまでどおり。"""
+    room.type(f"/approve {room.key(STAY)} end d002", OK, "/revert dc003", OK)
+    before, shown, inputs = room.log(), [], iter(["/confirm dp001", "y", "exit"])
+    cli.run(room.session(), lambda prompt: next(inputs), shown.append)
+    assert room.log() != before and "（y/N）" in "\n".join(shown) and codes("\n".join(shown)) == []
 
 
 # --- 会話での「取り消し」「却下」「保留」と、人の承認は、別のもの（docs/candidates.md 7.1 の4つの条件） ---
@@ -677,11 +778,11 @@ def test_what_is_said_later_never_changes_an_approved_decision(room):
 
 
 def test_every_standing_is_told_apart(room):
-    room.type(f"/approve {room.key(FORM)}", "y", f"/approve {room.key(NINETY)} replace d001", "y", "/revert dc005", "y", f"/disapprove {room.key(TASK)} 終わった作業", "y",
-              f"/approve {room.key(STAY)} end d002", "y")
+    room.type(f"/approve {room.key(FORM)}", OK, f"/approve {room.key(NINETY)} replace d001", OK, "/revert dc005", OK, f"/disapprove {room.key(TASK)} 終わった作業", OK,
+              f"/approve {room.key(STAY)} end d002", OK)
     shown = room.type("/list 済", "/list", "/list 4", "/review", "/decisions", f"/show {room.key(TASK)}")
-    for line in (f"決定・承認済み（d003 の下） 2026-12-18 09:10「{FORM}」", f"変更・確定を取り消し、確認待ち（d004 の下） 2026-12-18 09:02「{NINETY}」",
-                 f"決定・承認しなかった 2026-12-18 09:12「{TASK}」", f"維持・承認済み（d002 の下） 2026-12-18 09:04「{STAY}」", f"取り消し・未確認 2026-12-18 09:04「{BLUE}」",
+    for line in (f"決定・承認済み（d003 として登録） 2026-12-18 09:10「{FORM}」", f"変更・確定を取り消し、確認待ち（d001 の置き換え → d004） 2026-12-18 09:02「{NINETY}」",
+                 f"決定・承認しなかった 2026-12-18 09:12「{TASK}」", f"維持・承認済み（d002 の終了） 2026-12-18 09:04「{STAY}」", f"取り消し・未確認 2026-12-18 09:04「{BLUE}」",
                  f"保留・未確認 2026-12-18 09:06「{VOICE}」", f"[決定・未確認] ① 2026-12-18 09:00「{AIM}」", f"d001（有効）{KEEP}", f"d002（終了）{ONE}", f"d004（確認待ち）{NINETY}",
                  "会話での状態：決定・承認しなかった", "「承認しない」とした（rv0001） メモ「終わった作業」"):
         assert line in shown, line
@@ -701,8 +802,8 @@ def test_the_course_of_the_reviews_is_kept(room, monkeypatch):
         return clock[0].isoformat()
     monkeypatch.setattr(chat, "timestamp_now", tick)
     monkeypatch.setattr(intake, "now_iso", tick)
-    room.type(f"/disapprove {room.key(NINETY)} まだ早い", "y", "/revert rv0001", "y", f"/approve {room.key(NINETY)} replace d001", "y", "/revert dc004", "y", "/reject dp001", "y",
-              f"/approve {room.key(NINETY)} end d001", "y")
+    room.type(f"/disapprove {room.key(NINETY)} まだ早い", OK, "/revert rv0001", OK, f"/approve {room.key(NINETY)} replace d001", OK, "/revert dc004", OK, "/reject dp001", OK,
+              f"/approve {room.key(NINETY)} end d001", OK)
     data = room.json("show", room.key(NINETY))
     assert [(r["action"], r["id"], r["about"], r["memo"]) for r in data["reviews"]] == [
         ("disapprove", "rv0001", None, "まだ早い"), ("restore", "rv0002", None, None), ("approve", "dc003", "d003", None), ("replace", "dc004", "d001", None),
@@ -710,25 +811,347 @@ def test_the_course_of_the_reviews_is_kept(room, monkeypatch):
     shown = room.type(f"/show {room.key(NINETY)}")
     order = [shown.index(text) for text in ("「承認しない」とした（rv0001） メモ「まだ早い」", "「承認しない」の取り消し（rv0002）", "承認して登録（d003・dc003）", "承認して置き換え（d001・dc004）",
                                             "登録・変更の取り消し（dc004・dr001）", "確認待ちの却下（dp001・dj001）", "承認して終了（d001・dc005）")]
-    assert order == sorted(order) and "人が確かめた結果：承認済み（登録済みの判断 d001" in shown
+    assert order == sorted(order) and f"人が確かめた結果：承認済み（登録済みの判断 d001「{KEEP}」。承認したのは、d001 の終了）" in shown
 
 
 # --- 読み直し ---
 
 
 def test_an_approval_follows_the_same_reading_after_reading_again(room):
-    room.type(f"/approve {room.key(FORM)}", "y", f"/approve {room.key(NINETY)} replace d001", "y")
+    room.type(f"/approve {room.key(FORM)}", OK, f"/approve {room.key(NINETY)} replace d001", OK)
     before, old = room.log(), room.key(FORM)
-    words = "記録は、1行に1件ずつ残す。"
-    room.read_again({**READS, "記録の形式は1行1件のファイルに決めました": [{"statement": words, "nature": "durable"}]})
-    assert room.key(words) != old and room.verdicts() == {words: cand.APPROVED, NINETY: cand.APPROVED} and room.must() == {AIM: ["purpose"]}
-    shown = room.type("/list 済", f"/show {room.key(words)}", f"/approve {room.key(words)}")
-    assert f"決定・承認済み（d003 の下） 2026-12-18 09:10「{words}」" in shown and "は、承認済みです（d003）" in shown
-    assert room.log() == before and room.state()["decisions"]["d003"]["statement"] == FORM and room.cli("verify")[0] == 0  # 登録した内容は、変わらない
+    room.read_again(READS)
+    assert room.key(FORM) != old and room.verdicts() == {FORM: cand.APPROVED, NINETY: cand.APPROVED} and room.must() == {AIM: ["purpose"]}
+    shown = room.type("/list 済", f"/show {room.key(NINETY)}", f"/approve {room.key(FORM)}", f"/approve {room.key(NINETY)} replace d001", "/list 読み直し")
+    assert f"決定・承認済み（d003 として登録） 2026-12-18 09:10「{FORM}」" in shown and "は、承認済みです（d003 として登録）" in shown
+    assert f"変更・承認済み（d001 の置き換え → d004） 2026-12-18 09:02「{NINETY}」" in shown and "は、承認済みです（d001 の置き換え → d004）" in shown
+    assert f"人が確かめた結果：承認済み（登録済みの判断 d004「{NINETY}」。承認したのは、d001 の置き換え → d004）" in shown and "承認済みとしていないもの 0 件（新しい順）" in shown
+    assert room.log() == before and room.cli("verify")[0] == 0  # 登録した内容は、変わらない
+
+
+def ninety(statement=NINETY, event="change", follows=("d001",), **changes):
+    """「推奨どおり承認します」の、別の読み取り方。はじめの読み取りは、d001 への「変更」。"""
+    return {**READS, "推奨どおり承認します": [{"event": event, "statement": statement, "ai": ai(2, "保存期間は90日にする"), "follows": list(follows), "nature": "interim", **changes}]}
+
+
+WIDER = NINETY + "書き手も2つにする。"
+NOT_APPROVED = "いまの読み取りは、承認したものではありません。そのときと違う所："
+
+
+@pytest.mark.parametrize("words, reads, why, must", [
+    (NINETY, ninety(follows=["d002"]), "相手（d002 が加わった、d001 が外れた）", True),
+    (NINETY, ninety(follows=["d001", "d002"]), "相手（d002 が加わった）", True),
+    (NINETY, ninety(follows=[]), "相手（d001 が外れた）", False),
+    (WIDER, ninety(WIDER), f"文（そのときの AI の文は「{NINETY}」）", True),
+    (WIDER, ninety(WIDER, follows=["d001", "d002"]), f"文（そのときの AI の文は「{NINETY}」）・相手（d002 が加わった）", True),
+    (NINETY, ninety(nature="durable"), "方針の性質", True),
+    (NINETY, ninety(when={"n": 3, "quote": "記事にも使う"}), "時期", True),
+    (NINETY, ninety(event="decline"), "起きたこと（変更 → 却下）", True),
+    (NINETY, ninety(ai=ai(2, "色は赤にする")), "どの読み取りに当たるか、決められない", True),
+], ids=["another", "added", "gone", "words", "words-added", "nature", "when", "event", "proposal"])
+def test_an_approval_does_not_cover_another_content_or_target(room, words, reads, why, must):
+    """読み直しで、人が見ていない内容か相手になったら、承認が無かったときと同じ所に、前の承認を添えて、もう一度出す。"""
+    room.approve(NINETY, "replace", "d001")
+    before, status = room.log(), room.status()
+    room.read_again(reads)
+    key = room.key(words)
+    assert room.verdicts() == {} and (words in room.must()) == must
+    assert room.json("list")["counts"]["loose"] == (1 if must else 2)  # どの判断にも結ばれなくなったものは、結ばれなかった「変更」の件数に入る
+    shown = room.type("/review", "/list 読み直し", f"/show {key}", "/list 済")
+    review, lapsed, one, done = shown.split("確認> ")[1:]
+    assert "未確認（前の承認とは違う）" in one and f"{NOT_APPROVED}{why}\n" in one and f"前に承認したもの：d003「{NINETY}」" in lapsed
+    assert f"登録済みの判断 d003（有効）：「{NINETY}」（d001 の置き換えとして承認）" in one and "確かめた候補 0 件" in done
+    assert (f"{NOT_APPROVED}{why}\n" in review) == must and "承認済みとしていないもの 1 件（/list 読み直し）。前の登録は変わっていません" in review
+    code, listed = room.cli("list")
+    assert "未確認（前の承認とは違う）" in listed and room.json("list")["counts"]["lapsed"] == 1 and room.json("list")["counts"]["approved"] == 0
+    assert "承認済みとしていないもの 1 件（list の「未確認（前の承認とは違う）」。前の登録は変わっていません）" in listed
+    assert room.log() == before and room.status() == status and room.cli("verify")[0] == 0  # 前の承認の記録も、登録した内容も、変えない
+
+
+def test_an_approval_of_the_end_does_not_cover_another_target(room):
+    room.approve(BLUE)
+    room.approve(STOP, "end", "d003")
+    assert room.verdicts() == {BLUE: cand.APPROVED, STOP: cand.APPROVED}
+    shown = room.type("/list 済")
+    assert f"取り消し・承認済み（d003 の終了） 2026-12-18 09:08「{STOP}」。この文は登録していません" in shown and "d003 として登録" in shown
+    room.read_again({**READS, "画面の色は青をやめます": [{"event": "withdraw", "statement": STOP, "follows": ["d002"]}]})
+    assert room.verdicts() == {BLUE: cand.APPROVED} and room.must()[STOP] == ["registered"]
+    assert f"{NOT_APPROVED}相手（d002 が加わった、d003 が外れた）" in room.type("/review") and room.status()["d002"] == "active"
+
+
+def relink(room, *links):
+    """つなぎだけを、新しい設定で、全部やり直す。候補の ID も内容も変わらない。"""
+    room.configure(link={"model": f"model-{len(room.records())}"})
+    reader = Reader(READS, links)
+    code, text = room.run(reader, "--redo")
+    assert code in (0, 2) and not reader.count(cand.EXTRACT), text
+
+
+def test_an_approval_does_not_cover_a_target_added_by_linking_only(room):
+    room.approve(NINETY, "replace", "d001")
+    key = room.key(NINETY)
+    relink(room, (NINETY, "d002", "related"))
+    assert room.key(NINETY) == key and room.verdicts() == {} and room.must()[NINETY] == ["registered"]
+    assert f"{NOT_APPROVED}相手（d002 が加わった）" in room.type("/review")
+    relink(room)
+    assert room.verdicts() == {NINETY: cand.APPROVED} and NINETY not in room.must()  # 元の相手に戻れば、承認も当てはまる
+
+
+def test_an_approval_does_not_cover_a_target_lost_by_linking_only(room):
+    sixty = "保存期間を60日に変える。"
+    room.more(S2, "2026-12-19T00:00", ["保存期間は60日に変えます"], {"保存期間は60日に変えます": [{"event": "change", "statement": sixty}]}, [(sixty, "d001", "related")])
+    room.approve(sixty, "replace", "d001")
+    # 変えた対象か、承認で登録した判断（d003）に結ばれていれば当てはまる。ほかの判断だけに結ばれるか、どれにも結ばれなくなれば、当てはまらない
+    for target, kept in (("d001", True), ("d003", True), ("d002", False), (None, False)):
+        relink(room, *[(sixty, target, "related")] * bool(target))
+        assert (room.verdicts() == {sixty: cand.APPROVED}) == kept, target
+    assert "[確認] 前に承認したが、いまの読み取りは内容か相手が違うため、承認済みとしていないもの 1 件" in room.type("/review")
+
+
+@pytest.mark.parametrize("words, kept", [(NINETY, True), ("保存期間は、当面90日とする。", True), ("保存期間は90日とする。", False)], ids=["ai", "approved", "neither"])
+def test_an_edited_approval_covers_the_words_the_person_saw(room, words, kept):
+    """承認のときに直した文は、AI の元の文と一緒に、人が見ている。どちらとも違う文は、見ていない。"""
+    room.type(f"/edit {room.key(NINETY)} 文 保存期間は、当面90日とする。", f"/approve {room.key(NINETY)} replace d001", OK)
+    room.read_again(ninety(words))
+    assert room.verdicts() == ({words: cand.APPROVED} if kept else {}) and (words in room.must()) != kept
+    shown = room.type("/list 済", "/list 読み直し")
+    # 一覧の「」は AI の文なので、承認した文と違えば、承認した文も並べる
+    assert (f"2026-12-18 09:02「{NINETY}」。承認した文「保存期間は、当面90日とする。」" in shown) == (words == NINETY)
+    assert (f"2026-12-18 09:02「{words}」。前に承認したもの：d003「保存期間は、当面90日とする。」" in shown) != kept
+
+
+def test_a_relation_to_what_was_registered_later_keeps_the_approval(room):
+    """ただの関係は、確かめたときに登録済みだった判断に、新しく結ばれたときだけ、もう一度見せる。"""
+    room.approve(FORM)
+    room.approve(BLUE)  # FORM より前の発言。FORM を承認した後に登録した
+    relink(room, (FORM, "d004", "related"))
+    assert room.verdicts() == {FORM: cand.APPROVED, BLUE: cand.APPROVED}
+    relink(room, (FORM, "d001", "related"))
+    assert room.verdicts() == {BLUE: cand.APPROVED} and FORM not in room.must()  # 必ず見るものの種類ではないので、関係する決定に並ぶ
+    data = room.json("review")
+    assert [r["registered"] for r in data["related"]] == ["d001"] and "相手（d001 が加わった）" in room.type(f"/show {room.key(FORM)}")
+
+
+def test_a_change_to_what_was_registered_later_is_shown_again(room):
+    """前に承認した「変更」が、後から登録した判断を変えるものと分かったら、必ず見るものに出す。"""
+    room.more(S2, "2026-12-17T00:00", ["窓は2つにします"], {"窓は2つにします": [{"statement": "窓は2つ。"}]})
+    room.more(S3, "2026-12-19T00:00", ["窓は3つに変えます"], {"窓は3つに変えます": [{"event": "change", "statement": "窓は3つ。"}]}, [("窓は3つ。", "窓は2つ。", "related")])
+    room.approve("窓は3つ。")
+    assert room.verdicts() == {"窓は3つ。": cand.APPROVED} and "窓は3つ。" not in room.must()
+    shown = room.approve("窓は2つ。")
+    assert "[確認] 必ず見るものに、新しく入りました：" in shown and room.must()["窓は3つ。"] == ["registered"] and room.verdicts() == {"窓は2つ。": cand.APPROVED}
+    shown = room.type(f"/approve {room.key('窓は3つ。')} replace d004", f"/approve {room.key('窓は3つ。')} end d004", OK, "/list 済")
+    assert "同じ内容の判断があるので、登録しません: d003" in shown and "対象をやめるだけなら end を選んでください" in shown
+    assert room.status()["d004"] == "ended" and "窓は3つ。" not in room.must() and "変更・承認済み（d003 として登録・d004 の終了）" in shown
+
+
+@pytest.mark.parametrize("before, after", [("project", "task"), ("project", None), ("task", "project")])
+def test_an_approval_of_a_purpose_does_not_cover_another_range(room, before, after):
+    """個別の作業の目的として確かめたものが、読み直しで全体の目的になったら、もう一度見せる。逆も、承認したものとは違うと示す。"""
+    def reads(level):
+        return {**READS, "過去の判断を忘れずに使えること": [{"kind": "purpose", "level": level, "statement": AIM}]}
+    room.read_again(reads(before))
+    room.approve(AIM)
+    assert room.verdicts() == {AIM: cand.APPROVED} and AIM not in room.must()
+    room.read_again(reads(after))
+    assert room.verdicts() == {} and (AIM in room.must()) == (after != "task")
+    assert f"{NOT_APPROVED}目的の範囲\n" in room.type(f"/show {room.key(AIM)}") and room.status()["d003"] == "active"
+
+
+def test_a_purpose_read_as_replacing_a_later_one_is_shown_again(room):
+    """前に承認した目的が、後から登録した目的を置き換えるものと読まれているとき。どちらも有効なまま、黙って並べない。"""
+    keep = "判断を残せるようにする。"
+    room.more(S2, "2026-12-17T00:00", ["このツールの目的は判断を残すことです"], {"このツールの目的は判断を残すことです": [{"kind": "purpose", "level": "project", "statement": keep}]})
+    relink(room, (AIM, keep, "replaces"))
+    room.approve(AIM)
+    assert room.verdicts() == {AIM: cand.APPROVED}
+    room.approve(keep)
+    assert room.verdicts() == {keep: cand.APPROVED} and room.must()[AIM] == ["purpose"] and "相手（d004 が加わった）" in room.type("/review")
+    relink(room, (AIM, keep, "related"))  # ただの関係なら、後から登録したものに結ばれていても、そのまま
+    assert room.verdicts() == {AIM: cand.APPROVED, keep: cand.APPROVED}
+
+
+def test_a_relation_is_compared_with_the_last_review(room, monkeypatch):
+    """「承認しない」とした後に登録された判断は、その後の承認のときには登録済みだった。結ばれたら、もう一度見せる。"""
+    clock = [datetime(2026, 12, 20, tzinfo=timezone.utc)]
+
+    def tick(*args):
+        clock[0] += timedelta(seconds=1)
+        return clock[0].isoformat()
+    monkeypatch.setattr(chat, "timestamp_now", tick)
+    monkeypatch.setattr(intake, "now_iso", tick)
+    room.type(f"/disapprove {room.key(FORM)}", OK, f"/approve {room.key(BLUE)}", OK, f"/approve {room.key(FORM)}", OK)
+    relink(room, (FORM, "d003", "related"))
+    assert room.verdicts() == {BLUE: cand.APPROVED} and "相手（d003 が加わった）" in room.type(f"/show {room.key(FORM)}")
+
+
+def test_only_the_reading_of_the_same_matter_is_named_as_the_earlier_approval(room):
+    """同じ発言から、別の種類や、別の案についての読み取りも出ているとき。前の承認と並べるのは、同じ件だけ。"""
+    room.approve(FORM)
+    room.read_again({**READS, "記録の形式は1行1件のファイルに決めました": [{"statement": "形式は1行1件。"}, {"kind": "purpose", "level": "task", "statement": "記録を読めるようにする。"}]})
+    shown = room.type("/list 読み直し")
+    assert "承認済みとしていないもの 1 件" in shown and f"「形式は1行1件。」。前に承認したもの：d003「{FORM}」" in shown and "記録を読めるようにする。" not in shown
+
+
+def test_only_the_reading_of_the_same_proposal_is_named_as_the_earlier_approval(room):
+    two_from_the_same_words(room)
+    room.approve("色は赤。")
+    room.read_again({**READS, "その2つでお願いします": [{"statement": "赤で決める。", "ai": ai(2, "色は赤にします")}, {"statement": "90日で決める。", "ai": ai(2, "期間は90日にします")}]})
+    shown = room.type("/list 読み直し")
+    assert "承認済みとしていないもの 1 件" in shown and "「赤で決める。」。前に承認したもの：d003「色は赤。」" in shown and "90日で決める。" not in shown
+
+
+def test_what_followed_stays_in_sight_beside_a_misdirected_message(room):
+    """「宛先違い」とされた発言が、ほかにあるときも（必ず見るものは、その報告が誤りだったとみなした計算から決める）。"""
+    room.approve(BLUE)
+    room.read_again({**READS, "画面の色は青にします": [{"statement": BLUE + "字は白にする。", "nature": "technology"}]})
+    talk = Talk(S2, "2026-12-19T00:00")
+    talk.turn("通知の音は鳴らしません")
+    talk.turn("さきほどの発言は、別の件への宛先違いでした")
+    room.load(talk).run(Reader({"通知の音は鳴らしません": [{"statement": "音は鳴らさない。", "nature": "durable"}]}, misdirected=[("通知の音は鳴らしません", "宛先違いでした")]))
+    assert room.must()["音は鳴らさない。"] == ["misdirected"] and room.must()[STOP] == ["registered"]
+
+
+def test_what_followed_an_approved_reading_stays_in_sight(room):
+    """承認が当てはまらなくなっても、それを受けた後の「取り消し」が、登録した判断へのものだったことは、見落とさない。"""
+    room.approve(BLUE)
+    assert room.must()[STOP] == ["registered"]
+    deep = BLUE + "字は白にする。"
+    room.read_again({**READS, "画面の色は青にします": [{"statement": deep, "nature": "technology"}]})
+    assert room.verdicts() == {} and room.must()[STOP] == ["registered"] and deep not in room.must()
+    listed, shown = room.cli("list")[1], room.type("/review", f"/show {room.key(deep)}")
+    assert f"内容か相手が違うので、承認済みではない [取り消し・未確認（前の承認とは違う）]：2026-12-18 09:04「{deep}」" in listed.split(f"d003「{BLUE}」")[1]
+    assert f"登録済みの判断 d003（有効）：「{BLUE}」" in shown and f"登録済み「{BLUE}」 d003" in shown.split("経緯（")[1]
+    room.approve(STOP, "end", "d003")
+    assert room.verdicts() == {STOP: cand.APPROVED} and STOP not in room.must() and room.status()["d003"] == "ended"
+    assert room.json("list")["counts"]["lapsed"] == 1  # 決定のほうは、前の承認とは違うまま
+
+
+def test_a_reading_whose_target_moved_can_be_settled(room):
+    """前の登録を残したまま片付けるなら「承認しない」。新しい相手も変えるなら、もう1つの操作として承認する。"""
+    room.approve(NINETY, "replace", "d001")
+    relink(room, (NINETY, "d002", "related"))
+    key, before = room.key(NINETY), room.log()
+    shown = room.type(f"/disapprove {key}", OK, "/list 済", f"/show {key}")
+    assert "AI が結んでいる登録済みの判断：d001・d002（この記録では、どれも変わりません）" in shown and "前に、同じ所の候補から承認した d003 も、そのままです" in shown
+    assert "変更・承認済み（d001 の置き換え → d003。後から「承認しない」とも記録 rv0001）" in shown and NINETY not in room.must() and room.log() == before
+    assert "・d001 の置き換え → d003。後から「承認しない」とも記録（rv0001）：" in room.cli("list")[1] and room.json("list")["counts"]["lapsed"] == 0
+    relink(room)
+    relink(room, (NINETY, "d002", "related"))
+    assert room.verdicts() == {NINETY: cand.APPROVED}  # 片付けたことは、つなぎをやり直しても残る
+    room.type("/revert rv0001", OK)
+    assert room.verdicts() == {} and room.must()[NINETY] == ["registered"]
+    shown = room.type(f"/approve {key} end d002", OK, "/list 済", f"/approve {key} end d003", "/revert dc005", OK, f"/approve {key} add", "/reject dp002", OK)
+    assert "変更・承認済み（d001 の置き換え → d003・d002 の終了）" in shown and "は、承認済みです（d001 の置き換え → d003・d002 の終了）" in shown
+    assert "確認待ちです（dp002）" in shown  # 2つ目の確定だけを取り消したとき
+    assert room.status() == {"d001": "superseded", "d002": "active", "d003": "active"} and room.verdicts() == {} and room.must()[NINETY] == ["registered"]
+
+
+@pytest.mark.parametrize("follows", [["d002"], []], ids=["another", "none"])
+def test_a_reading_that_lost_its_target_can_be_put_away(room, follows):
+    room.approve(NINETY, "replace", "d001")
+    room.read_again(ninety(follows=follows))
+    assert room.verdicts() == {}
+    room.type(f"/disapprove {room.key(NINETY)}", OK)
+    assert room.verdicts() == {NINETY: cand.APPROVED} and NINETY not in room.must() and room.json("list")["counts"]["lapsed"] == 0
+    assert "d001 の置き換え → d003。後から「承認しない」とも記録 rv0001" in room.type("/list 済")
+
+
+def test_a_disapproval_stays_when_what_it_spoke_of_is_registered_later(room):
+    """「やめる」を承認しないとしたとき、その相手の発言も見ている。相手を後から登録しても、もう一度は見せない。"""
+    room.type(f"/disapprove {room.key(STOP)}", OK)
+    shown = room.approve(BLUE)
+    assert "会話の中で、後から「取り消し」になったと読まれています" in shown  # 登録するときに、そのことは伝える
+    assert room.verdicts() == {STOP: cand.DISAPPROVED, BLUE: cand.APPROVED} and STOP not in room.must()
+
+
+def test_what_is_reached_through_another_reading_is_shown_and_counted_as_seen(room):
+    """登録済みの判断について出された案を通して、その判断に関係する発言。文面で見せて、見たものとして扱う。"""
+    talk_more(room, {"期間は45日でどうでしょう": [{"event": "raise", "statement": "45日にする案。", "follows": ["d001"]}], "ではそう変えます": [
+        {"event": "change", "statement": "45日に変える。", "follows": ["期間は45日でどうでしょう"]}], "それで決めます": [{"statement": "45日に決める。", "follows": ["期間は45日でどうでしょう"]}]})
+    assert room.must()["45日に変える。"] == ["registered"]
+    shown = room.type(f"/disapprove {room.key('45日に変える。')}", OK, f"/approve {room.key('45日に決める。')}", OK)
+    assert "AI が結んでいる登録済みの判断：d001（この記録では" in shown and f"d001（有効）「{KEEP}」：AI が、ほかの発言を通して結んだ" in shown
+    assert room.verdicts() == {"45日に変える。": cand.DISAPPROVED, "45日に決める。": cand.APPROVED} and "45日に変える。" not in room.must()
+
+
+def test_a_disapproval_does_not_cover_a_target_added_later(room):
+    room.type(f"/disapprove {room.key(NINETY)}", OK)
+    relink(room, (NINETY, "d002", "related"))
+    assert room.verdicts() == {} and room.must()[NINETY] == ["registered"]
+    assert "前に、同じ所の候補を「承認しない」としました（rv0001" in room.type("/review")
+    relink(room)
+    assert room.verdicts() == {NINETY: cand.DISAPPROVED}
+
+
+def test_the_targets_that_were_shown_are_kept_with_the_approval(room):
+    """AI が2つの判断に結んだ変更を、1つだけに使うとき。もう1つは変えないことも、承認する文面に出て、記録に残る。"""
+    room.read_again(ninety(follows=["d001", "d002"]))
+    shown = room.approve(NINETY, "replace", "d001")
+    assert "  d002 は、変えません（AI は、この発言を、d002 への「変更」とも読んでいます）" in shown.split("元の読み取り")[0]
+    kept = room.state()["decisions"]["d003"]["candidate"]
+    assert kept["about"] == ["d001", "d002"] and room.verdicts() == {NINETY: cand.APPROVED} and NINETY not in room.must()
+    room.type(f"/disapprove {room.key(STAY)}", OK)
+    assert json.loads(room.reviews()["rv0001.json"])["candidates"][0]["about"] == ["d002"]
+    approval, = room.json("show", room.key(NINETY))["reviewed"]["approvals"]
+    assert [approval[k] for k in ("operation", "target", "decision", "about", "statement")] == ["replace", "d001", "d003", ["d001", "d002"], NINETY]
+    room.read_again(ninety(follows=["d002"]))  # 変えた対象から外れ、変えないとした判断だけに結ばれた
+    assert NINETY not in room.verdicts() and f"{NOT_APPROVED}相手（d001 が外れた）" in room.type("/review")
+
+
+def test_an_approval_without_the_recorded_targets_covers_only_its_own(room):
+    """相手の記録（about）が無かったころの行も読める。その承認は、変えた対象と、登録した判断だけに当てはまる。"""
+    room.approve(NINETY, "replace", "d001")
+    rows = room.rows()
+    assert rows[-1]["events"][0]["candidate"].pop("about") == ["d001"]
+    room.decisions.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    assert room.verdicts() == {NINETY: cand.APPROVED}
+    relink(room, (NINETY, "d002", "related"))
+    assert room.verdicts() == {} and room.must()[NINETY] == ["registered"]
+    room.read_again(ninety(follows=[]))
+    assert room.verdicts() == {} and "相手（d001 が外れた）" in room.type(f"/show {room.key(NINETY)}")
+
+
+def test_an_approval_without_the_recorded_targets_covers_what_was_kept_beside_it(room):
+    room.approve(STAY, "add")
+    rows = room.rows()
+    assert rows[-1]["events"][0]["related"] == ["d002"] and rows[-1]["events"][0]["candidate"].pop("about") == ["d002"]
+    room.decisions.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    assert room.verdicts() == {STAY: cand.APPROVED}
+
+
+@pytest.mark.parametrize("about", ["d001", [1], [""], None, {"d001": 1}])
+def test_the_recorded_targets_are_checked(room, about):
+    room.approve(FORM)
+    event, = room.rows()[-1]["events"]
+    assert dm.replay([event])["decisions"]["d003"]["candidate"]["about"] == []
+    event["candidate"]["about"] = about
+    with pytest.raises(dm.DecisionError, match="候補の出典"):
+        dm.replay([event])
+
+
+HOWS = [(), ("add",), *((how, target) for how in ("replace", "correct", "end") for target in ("d001", "d002"))]
+
+
+@pytest.mark.parametrize("how", HOWS, ids="-".join)
+def test_an_approval_covers_the_reading_that_was_just_approved(room, how):
+    """どの候補を、どのしかたで承認しても、承認した直後に「前の承認とは違う」にはならない。"""
+    room.more(S2, "2026-12-19T00:00", ["保存期間と書き手を変えます"], {"保存期間と書き手を変えます": [{"event": "change", "statement": "両方を変える。", "follows": ["d001"]}]},
+              [("両方を変える。", "d002", "related"), ("両方を変える。", NINETY, "same"), ("両方を変える。", BLUE, "related")])
+    book = room.book()
+    for event in book.events.values():
+        try:
+            made = room.desk().prepare(ap.Request(ap.APPROVE, (event.id,), *how))
+        except ap.ApprovalError:
+            continue
+        view = ap._View(book, made.events("y", intake.now_iso()))
+        verdict = view.state.reviewed[event.id]
+        assert verdict["status"] == cand.APPROVED and not view.state.lapsed and event.id not in view.state.must, event.statement
 
 
 @pytest.mark.parametrize("readings", [
-    [{"event": "change", "statement": FORM}], [{"statement": "形式を1行1件にする。"}, {"statement": "形式をファイルにする。"}]], ids=["event", "split"])
+    [{"event": "change", "statement": FORM}], [{"statement": "形式を1行1件にする。"}, {"statement": "形式をファイルにする。"}],
+    [READS["記録の形式は1行1件のファイルに決めました"][0], {"statement": "形式をファイルにする。"}]], ids=["event", "split", "beside-the-same"])
 def test_a_reading_that_no_longer_matches_is_shown_again_with_the_earlier_approval(room, readings):
     room.approve(FORM)
     before = room.log()
@@ -738,16 +1161,16 @@ def test_a_reading_that_no_longer_matches_is_shown_again_with_the_earlier_approv
     shown = room.type(f"/show {keys[0]}", f"/approve {keys[0]} {room.key(TASK)}", f"/edit {keys[0]} 文 別の文", f"/approve {keys[0]}")
     assert f"[確認] 前に、同じ所の候補から承認した、登録済みの判断 d003（有効）：「{FORM}」" in shown
     assert "前に、同じ所の候補を承認している（d003）ため、まとめては承認できません" in shown
-    assert "[注意] 前に、同じ所の候補を承認しています（d003）。同じ内容なら、登録すると二重になります" in shown
+    assert "[注意] 前に、同じ所の候補を承認しています（d003）。いまの読み取りは、そのとき承認したものと違います。同じ内容なら、登録すると二重になります" in shown
     assert room.log() == before
 
 
 def test_a_disapproval_is_not_carried_over_but_told(room):
-    room.type(f"/disapprove {room.key(NINETY)} まだ早い", "y")
+    room.type(f"/disapprove {room.key(NINETY)} まだ早い", OK)
     assert room.must() == {AIM: ["purpose"]}
     room.read_again(READS)
     assert room.verdicts() == {} and room.must() == {AIM: ["purpose"], NINETY: ["registered"]}  # 読み直した後は、もう一度見せる
-    shown = room.type(f"/approve {room.key(NINETY)} replace d001", "n", "/revert", "/revert rv0001", "y")
+    shown = room.type(f"/approve {room.key(NINETY)} replace d001", "n", "/revert", "/revert rv0001", OK)
     assert shown.count("前に、同じ所の候補を「承認しない」としました（rv0001") == 1  # 必ず見るものの中で示す
     assert "[注意] 前に、同じ所の候補を「承認しない」としています（rv0001）" in shown and "[承認しない] rv0001" in shown
     assert f"- 「{NINETY}」" in shown and "（いまは使っていない読み取り）" in shown and "rv0001 を取り消しました（rv0002）" in shown and room.cli("verify")[0] == 0
@@ -758,15 +1181,16 @@ def test_a_disapproval_is_not_carried_over_but_told(room):
 
 def test_a_disapproval_is_kept_outside_the_ledger_and_can_be_taken_back(room):
     before, form = room.log(), room.key(FORM)
-    shown = room.type(f"/disapprove {room.key(NINETY)}、{form} まだ、決めない, 2 件とも", "y")
+    shown = room.type(f"/disapprove {room.key(NINETY)}、{form} まだ、決めない, 2 件とも", OK)
     assert "「承認しない」と記録する候補 2 件" in shown and "メモ：「まだ、決めない, 2 件とも」" in shown and "2 件を記録しました（rv0001。取り消すには /revert rv0001）" in shown
     assert room.log() == before and room.verdicts() == {NINETY: cand.DISAPPROVED, FORM: cand.DISAPPROVED} and room.must() == {AIM: ["purpose"]}
     record, = (json.loads(raw) for raw in room.reviews().values())
-    assert (record["project"], record["action"], record["memo"], record["input"]) == (PROJECT, "disapprove", "まだ、決めない, 2 件とも", "y") and FORM in record["presented"]
+    assert (record["project"], record["action"], record["memo"], record["input"]) == (PROJECT, "disapprove", "まだ、決めない, 2 件とも", *codes(shown)) and FORM in record["presented"]
+    assert codes(record["presented"]) == [record["input"]]  # 見せたコードと、打ったコードの両方が残る
     assert [c["statement"] for c in record["candidates"]] == [NINETY, FORM] and record["candidates"][0]["ai"][0]["quote"] == "保存期間は90日にする"
     listed = room.cli("list")[1]
     assert f"[決定・承認しなかった] 2026-12-18 09:10「{FORM}」" in listed and "「承認しなかった」と付いたもののほかは、すべて未確認です" in listed
-    shown = room.type(f"/disapprove {form}", "/revert rv0001", "n", "/revert rv0002", "/revert rv0001", "y", "/revert rv0001", "/revert rv0002")
+    shown = room.type(f"/disapprove {form}", "/revert rv0001", "n", "/revert rv0002", "/revert rv0001", OK, "/revert rv0001", "/revert rv0002")
     assert "もう「承認しない」としています（rv0001）" in shown and "「承認しない」のままです" in shown and "rv0002 という確認の記録はありません" in shown
     assert "rv0001 を取り消しました（rv0002）。候補は未確認に戻りました" in shown and "rv0001 は、取り消し済みか" in shown and "rv0002 は、取り消しの記録です" in shown
     assert room.verdicts() == {} and room.must() == {AIM: ["purpose"], NINETY: ["registered"]} and list(room.reviews()) == ["rv0001.json", "rv0002.json"]
@@ -774,28 +1198,28 @@ def test_a_disapproval_is_kept_outside_the_ledger_and_can_be_taken_back(room):
 
 
 def test_an_approval_wins_over_an_earlier_disapproval(room):
-    room.type(f"/disapprove {room.key(FORM)}", "y")
+    room.type(f"/disapprove {room.key(FORM)}", OK)
     shown = room.approve(FORM)
     assert "[注意] この候補は、前に「承認しない」としています（rv0001）。承認すると、登録が優先されます" in shown and room.verdicts() == {FORM: cand.APPROVED}
-    room.type("/revert dc003", "y")
+    room.type("/revert dc003", OK)
     assert room.verdicts() == {FORM: cand.DISAPPROVED}  # 登録を取り消すと、前の記録に戻る
 
 
 @pytest.mark.parametrize("event, back", [("decide", True), ("change", True), ("affirm", True), ("defer", False), ("raise", False), ("decline", False), ("withdraw", False)])
 def test_a_disapproved_candidate_comes_back_when_it_is_said_again(room, event, back):
-    room.type(f"/disapprove {room.key(FORM)}", "y")
+    room.type(f"/disapprove {room.key(FORM)}", OK)
     room.more(S2, "2026-12-19T00:00", ["形式の件の続きです"], {"形式の件の続きです": [{"event": event, "statement": "形式の件。"}]}, [("形式の件。", "1行1件のファイル", "same")])
     assert room.must() == {AIM: ["purpose"], NINETY: ["registered"], **({"形式の件。": ["again"]} if back else {})}
     shown = room.type()
     assert ("「承認しない」とした候補についての、その後の「" in shown and f"「承認しない」とした候補：2026-12-18 09:10「{FORM}」" in shown) == back
     if back:
-        room.type(f"/disapprove {room.key('形式の件。')}", "y")
+        room.type(f"/disapprove {room.key('形式の件。')}", OK)
         assert "形式の件。" not in room.must()
 
 
 def test_what_was_already_there_does_not_bring_a_disapproved_candidate_back(room):
     room.more(S2, "2026-12-19T00:00", ["形式の件の続きです"], {"形式の件の続きです": [{"statement": "形式の件。"}]}, [("形式の件。", "1行1件のファイル", "related")])
-    room.type(f"/disapprove {room.key(FORM)}", "y")
+    room.type(f"/disapprove {room.key(FORM)}", OK)
     assert room.must() == {AIM: ["purpose"], NINETY: ["registered"]}
 
 
@@ -811,14 +1235,14 @@ def broken(change):
     broken({"at": "昨日"}), broken({"kind": "candidate_call"}), broken({"candidates": [{"id": "ex-1.1"}]}), None],
     ids=["edited", "action", "empty", "name", "project", "time", "kind", "candidate", "not-json"])
 def test_a_damaged_review_hides_nothing_and_stops_further_reviews(room, damage):
-    room.type(f"/disapprove {room.key(NINETY)}", "y", f"/disapprove {room.key(FORM)}", "y")
+    room.type(f"/disapprove {room.key(NINETY)}", OK, f"/disapprove {room.key(FORM)}", OK)
     path = room.store / cand.REVIEWS_DIR / "rv0001.json"
     path.write_text(json.dumps(damage(json.loads(path.read_text(encoding="utf-8")))) if damage else "{", encoding="utf-8")
     assert room.verdicts() == {} and room.must() == {AIM: ["purpose"], NINETY: ["registered"]}  # 読めない記録が、どれの取り消しだったかは分からない
     code, listed = room.cli("list")
     assert code == 1 and "[壊れています] reviews/rv0001.json" in listed and "「承認しない」とした候補も、未確認として示しています" in listed and room.cli("verify")[0] == 1
     before = room.reviews()
-    shown = room.type(f"/disapprove {room.key(TASK)}", "/revert rv0002", f"/approve {room.key(FORM)}", "y")
+    shown = room.type(f"/disapprove {room.key(TASK)}", "/revert rv0002", f"/approve {room.key(FORM)}", OK)
     assert shown.count("[できません] 確認の記録に、読めないものがあるため、書けません") == 2 and room.reviews() == before
     assert room.verdicts() == {FORM: cand.APPROVED}  # 承認は、判断のログだけで決まる
     with pytest.raises(cand.CandidateError, match="読めないものがある"):
@@ -826,19 +1250,19 @@ def test_a_damaged_review_hides_nothing_and_stops_further_reviews(room, damage):
 
 
 def test_a_lost_review_is_noticed_by_its_number(room):
-    room.type(f"/disapprove {room.key(NINETY)}", "y", f"/disapprove {room.key(FORM)}", "y")
+    room.type(f"/disapprove {room.key(NINETY)}", OK, f"/disapprove {room.key(FORM)}", OK)
     (room.store / cand.REVIEWS_DIR / "rv0001.json").unlink()
     code, listed = room.cli("list")
     assert code == 2 and "[確認] 確認の記録の番号が飛んでいます（1 件。rv0001）" in listed and "reviews/rv0001.json: 記録がありません" in room.cli("verify")[1]
     assert room.verdicts() == {FORM: cand.DISAPPROVED} and NINETY in room.must()
-    room.type(f"/disapprove {room.key(TASK)}", "y")
+    room.type(f"/disapprove {room.key(TASK)}", OK)
     assert list(room.reviews()) == ["rv0002.json", "rv0003.json"]  # 無くなった番号は、使い回さない
 
 
 def test_reviews_of_two_projects_share_the_numbers_but_not_the_results(room):
-    room.type(f"/disapprove {room.key(FORM)}", "y")
+    room.type(f"/disapprove {room.key(FORM)}", OK)
     cand.save_review(room.store, "other", cand.DISAPPROVE, [{**ap.source_of(room.book().events[room.key(NINETY)]), "around": []}])
-    room.type(f"/disapprove {room.key(TASK)}", "y")
+    room.type(f"/disapprove {room.key(TASK)}", OK)
     assert list(room.reviews()) == ["rv0001.json", "rv0002.json", "rv0003.json"] and room.verdicts() == {FORM: cand.DISAPPROVED, TASK: cand.DISAPPROVED}
     assert room.json("verify") == {"calls": 2, "reviews": 2, "errors": [], "temporary_files": 0}
     assert "rv0002 という確認の記録はありません" in room.type("/revert rv0002")
@@ -847,7 +1271,7 @@ def test_reviews_of_two_projects_share_the_numbers_but_not_the_results(room):
 def test_a_disapproval_is_not_written_while_the_candidates_are_being_made(room):
     form = room.key(FORM)
     with FileLock(room.store / cand.LOCK_FILE):
-        shown = room.type(f"/disapprove {form}", "y", f"/approve {form}", "y")
+        shown = room.type(f"/disapprove {form}", OK, f"/approve {form}", OK)
     assert "[「承認しない」の記録] 書き込みに失敗しました" in shown and room.reviews() == {} and room.verdicts() == {FORM: cand.APPROVED}
 
 
@@ -855,13 +1279,13 @@ def test_a_disapproval_is_not_written_while_the_candidates_are_being_made(room):
 
 
 def test_the_first_purpose_is_written_by_the_user_and_only_once(room):
-    shown = room.type("/purpose  過去の判断を　忘れないこと ", "y", "/purpose 別の目的", "/decisions", "/decisions d003")
+    shown = room.type("/purpose  過去の判断を　忘れないこと ", OK, "/purpose 別の目的", "/decisions", "/decisions d003")
     kept = room.state()["decisions"]["d003"]
     assert (kept["kind"], kept["statement"], kept["purpose"]["role"], kept["candidate"], kept["evidence"]) == (
         "purpose", "過去の判断を 忘れないこと", "initial", None, None)
     assert "あなたがいま書いた文を、AI を通さずに登録します" in shown and "当初の目的は、d003 として登録済みです" in shown and "/revert dc003 で取り消してから" in shown
-    assert "[判断] d003（目的・有効）過去の判断を 忘れないこと" in shown and "目的の区分: 当初の目的" in shown and "見せた文面へ「y」と入力（dc003）" in shown
-    room.type("/revert dc003", "y", "/purpose 別の目的", "y")
+    assert "[判断] d003（目的・有効）過去の判断を 忘れないこと" in shown and "目的の区分: 当初の目的" in shown and f"見せた文面へ「{codes(shown)[0]}」と入力（dc003）" in shown
+    room.type("/revert dc003", OK, "/purpose 別の目的", OK)
     assert {k: d["statement"] for k, d in room.state()["decisions"].items() if d["status"] == "active" and d["kind"] == "purpose"} == {"d004": "別の目的"}
 
 
@@ -871,13 +1295,13 @@ def test_a_purpose_read_from_the_talk_never_becomes_the_first_one(room):
     assert "当初の目的は、まだ登録されていません。この登録は、当初の目的にはなりません" in shown and "区分：" in shown and "方針の性質：" not in shown.split("元の読み取り")[0].split("として登録する内容")[1]
     assert (kept["kind"], kept["purpose"]["role"], kept["purpose"]["related"], kept["nature"]) == ("purpose", "adds", [], None)
     assert room.json("list")["initial_purpose"] is None and "/purpose" not in shown
-    room.type("/purpose 過去の判断を忘れないこと", "y")
+    room.type("/purpose 過去の判断を忘れないこと", OK)
     assert room.json("list")["initial_purpose"]["id"] == "d004"
 
 
 @pytest.mark.parametrize("how, role, status", [("emphasis", "emphasis", "active"), ("replace", "replaces", "superseded"), ("correct", "restates", "corrected")])
 def test_a_purpose_is_changed_with_its_role(room, how, role, status):
-    shown = room.type("/purpose 過去の判断を忘れないこと", "y", f"/approve {room.key(FORM)} {how} d003")
+    shown = room.type("/purpose 過去の判断を忘れないこと", OK, f"/approve {room.key(FORM)} {how} d003")
     assert "[できません] " + ("重点の変更は、目的だけに使います" if how == "emphasis" else "目的 d003 と候補") in shown
     shown = room.approve(AIM, how, "d003")
     kept = room.state()["decisions"]
@@ -887,7 +1311,7 @@ def test_a_purpose_is_changed_with_its_role(room, how, role, status):
 
 def test_only_keeping_a_registered_purpose_needs_no_review(room):
     """登録した後の発言だけ。登録する前の発言は、どの目的のことかを、人が確かめる。"""
-    room.type("/purpose 過去の判断を忘れないこと", "y")
+    room.type("/purpose 過去の判断を忘れないこと", OK)
     keeps = lambda level: [{"kind": "purpose", "event": "affirm", "statement": "目的はそのまま。", "level": level}]  # noqa: E731
     room.more(S2, "2099-01-01T00:00", ["目的は変えません"], {"目的は変えません": keeps("project")}, [("目的はそのまま", "忘れないこと", "same")])
     assert room.must() == {AIM: ["purpose"], NINETY: ["registered"]} and "目的はそのまま。" in room.type("/list まとめ")
@@ -901,7 +1325,7 @@ def test_only_keeping_a_registered_purpose_needs_no_review(room):
 
 def test_an_edited_text_is_registered_with_what_the_ai_had_read(room):
     form = room.key(FORM)
-    shown = room.type(f"/edit {form} 文 記録は、当面1行1件にする。", f"/edit {form} 性質 4", f"/edit {form} 理由 -", f"/edit {form} 時期 次の版まで", f"/show {form}", f"/approve {form}", "y",
+    shown = room.type(f"/edit {form} 文 記録は、当面1行1件にする。", f"/edit {form} 性質 4", f"/edit {form} 理由 -", f"/edit {form} 時期 次の版まで", f"/show {form}", f"/approve {form}", OK,
                       f"/edit {form}")
     kept = room.state()["decisions"]["d003"]
     assert (kept["statement"], kept["nature"], kept["reason"], kept["effective_text"]) == ("記録は、当面1行1件にする。", "interim", None, "次の版まで")
@@ -919,7 +1343,7 @@ def test_an_edit_is_only_in_the_screen_until_it_is_approved(room):
     before = tree(room.folder)
     room.type(f"/edit {form} 文 別の文")
     assert changed(room, before) == {"memory/events/store.json"}
-    shown = room.type(f"/edit {form}", f"/edit {form} 文 別の文", f"/edit {form} 戻す", f"/approve {form}", "y")
+    shown = room.type(f"/edit {form}", f"/edit {form} 文 別の文", f"/edit {form} 戻す", f"/approve {form}", OK)
     assert "直した内容はありません" in shown and "直した内容を捨てました" in shown and room.state()["decisions"]["d003"]["statement"] == FORM
 
 
@@ -942,7 +1366,7 @@ def test_a_text_that_cannot_be_seen_as_it_is_is_never_registered(room, text):
     room.read_again({**READS, "記録の形式は1行1件のファイルに決めました": [{"statement": text}]})
     before, key = room.log(), room.key(text)
     assert "[できません] 内容に、画面で見えない文字が入っています。書き直してください" in room.type(f"/approve {key}") and room.log() == before
-    shown = room.type(f"/edit {key} 文 書き直した文。", f"/approve {key}", "n", f"/edit {key} 戻す", f"/approve {key} end d001", "y")
+    shown = room.type(f"/edit {key} 文 書き直した文。", f"/approve {key}", "n", f"/edit {key} 戻す", f"/approve {key} end d001", OK)
     assert "内容：「書き直した文。」（直しました。AI の元の文：" in shown  # 書き直せば、登録できる
     assert room.status() == {"d001": "ended", "d002": "active"}  # 終了では、その文を登録しないので、止めない
 
@@ -1008,31 +1432,39 @@ class Terminal(io.StringIO):
         return True
 
 
-@pytest.fixture
-def start(room, monkeypatch, capsys):
-    """ai-context-memory review を起動して、(終了コード, 表示) を返す。"""
+def environment(room):
+    """保存先を指定する環境変数。"""
     data = room.decisions.parent
     names = {f"ACM_{name}_FILE": data / file for name, file in {
         "HISTORY": "conversation.jsonl", "MEMORY": "memories.jsonl", "WORKING_MEMORY": "working_memory.json", "WORKING_MEMORY_HISTORY": "working_memory_history.jsonl",
         "LONG_TERM_MEMORY_STATE": "long_term_memory_state.json", "LONG_TERM_MEMORY_HISTORY": "long_term_memory_history.jsonl",
         "LONG_TERM_MEMORY_PENDING": "long_term_memory_pending.json", "LONG_TERM_MEMORY_CONFIRMATIONS": "long_term_memory_confirmations.jsonl",
         "LONG_TERM_MEMORY_REVERTS": "long_term_memory_reverts.jsonl", "AI_CALL_LOG": "ai_calls.jsonl"}.items()}
-    for name, value in {**names, "ACM_DECISIONS_FILE": room.decisions, "ACM_EVENTS_DIR": data / "events", "ACM_CANDIDATES_DIR": room.store, "ACM_DEVLOG_DIR": room.devlog,
-                        "ACM_PROJECT": PROJECT}.items():
-        monkeypatch.setenv(name, str(value))
+    return {k: str(v) for k, v in {**names, "ACM_DECISIONS_FILE": room.decisions, "ACM_EVENTS_DIR": data / "events", "ACM_CANDIDATES_DIR": room.store,
+                                   "ACM_DEVLOG_DIR": room.devlog, "ACM_PROJECT": PROJECT}.items()}
+
+
+@pytest.fixture
+def start(room, monkeypatch, capsys):
+    """ai-context-memory review を起動して、(終了コード, 表示) を返す。入力は、端末の代わりに、はじめから全部入っている（確認コードは、いつも 4827）。"""
+    monkeypatch.setattr(confirmation.Codes, "new", lambda self: "4827")
+    for name, value in environment(room).items():
+        monkeypatch.setenv(name, value)
     monkeypatch.chdir(room.folder)
     monkeypatch.setattr(cli, "ClaudeCLI", NoAI)
-    monkeypatch.setattr(cli.sys.stdout, "reconfigure", lambda **kwargs: None, raising=False)
 
-    def run(*inputs, args=("review",), terminal=Terminal):
+    def run(*inputs, args=("review",), terminal=Terminal, seen=True):
+        """seen は、標準出力が端末か（文面が画面に出るか）。"""
         monkeypatch.setattr(cli.sys, "stdin", terminal("".join(f"{text}\n" for text in inputs)))
+        monkeypatch.setattr(cli.sys.stdout, "reconfigure", lambda **kwargs: None, raising=False)
+        monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: seen, raising=False)
         code = cli.main(list(args))
         return code, capsys.readouterr().out
     return run
 
 
 def test_the_screen_is_started_from_the_command_line(room, start):
-    code, shown = start(f"/approve {room.key(FORM)}", "y", "exit")
+    code, shown = start(f"/approve {room.key(FORM)}", "4827", "exit")
     assert code == 0 and "判断の記憶のプロジェクト: sample" in shown and "確認専用の起動です。AI は呼びません" in shown and shown.rstrip().endswith("終了します。")
     assert room.verdicts() == {FORM: cand.APPROVED} and not (room.decisions.parent / "ai_calls.jsonl").exists()
     assert start("exit")[0] == 0
@@ -1053,8 +1485,9 @@ def test_a_start_that_cannot_be_checked_writes_nothing(room, start, monkeypatch)
     class Pipe(Terminal):
         def isatty(self):
             return False
-    code, shown = start(f"/approve {room.key(FORM)}", "y", terminal=Pipe)
-    assert code == 1 and "[エラー] 確認専用の起動は、端末から直接使ってください" in shown
+    for place in ({"terminal": Pipe}, {"seen": False}):  # 入力が端末でないとき。文面が画面に出ないとき
+        code, shown = start(f"/approve {room.key(FORM)}", "4827", **place)
+        assert code == 1 and "[エラー] 確認専用の起動は、端末から直接使ってください" in shown and tree(room.folder) == before
     assert start(args=("review", "--apply"))[0] == 2 and "使い方" in start(args=("review", "--apply"))[1]
     for name in ("ACM_DECISIONS_FILE", "ACM_CANDIDATES_DIR"):
         with monkeypatch.context() as without:
@@ -1067,7 +1500,7 @@ def test_the_screen_does_not_start_beside_a_chat(room, start):
     from ai_context_memory.locking import WriterLock
 
     with WriterLock([room.decisions]):
-        code, shown = start(f"/approve {room.key(FORM)}", "y")
+        code, shown = start(f"/approve {room.key(FORM)}", "4827")
     assert code == 1 and "起動しません" in shown and room.verdicts() == {}
 
 
@@ -1082,7 +1515,7 @@ def test_the_plain_chat_does_not_approve_candidates(room):
 
 
 def test_only_what_was_approved_is_handed_to_the_development_ai(room):
-    room.type(f"/approve {room.key(FORM)}", "y", f"/approve {room.key(NINETY)} replace d001", "y", f"/disapprove {room.key(TASK)}", "y", "/purpose 過去の判断を忘れないこと", "y")
+    room.type(f"/approve {room.key(FORM)}", OK, f"/approve {room.key(NINETY)} replace d001", OK, f"/disapprove {room.key(TASK)}", OK, "/purpose 過去の判断を忘れないこと", OK)
     out = io.StringIO()
     code = context_cli.main(["context", "--project", PROJECT, "--store", str(room.decisions), "--repo", str(room.folder)], out=out, err=io.StringIO())
     text = out.getvalue()
@@ -1106,11 +1539,11 @@ def test_a_message_said_to_be_misdirected_needs_its_own_approval(room):
     room.load(talk).run(Reader({"通知の音は鳴らしません": [{"statement": "通知の音は、鳴らさない。", "nature": "durable"}]}, misdirected=[("通知の音は鳴らしません", "宛先違いでした")]))
     sound = room.key("通知の音は、鳴らさない。")
     assert room.must()["通知の音は、鳴らさない。"] == ["misdirected"]
-    shown = room.type(f"/approve {sound} {room.key(FORM)}", f"/approve {sound}", "y", "/review", "/list 済")
+    shown = room.type(f"/approve {sound} {room.key(FORM)}", f"/approve {sound}", OK, "/review", "/list 済")
     assert "「宛先違い」とされているため、まとめては承認できません" in shown and "[注意] この発言は「宛先違い」とされています" in shown
     assert room.verdicts() == {"通知の音は、鳴らさない。": cand.APPROVED} and room.must() == {AIM: ["purpose"], NINETY: ["registered"]}
     assert room.state()["decisions"]["d003"]["candidate"]["misdirected"]["quote"] == "宛先違いでした"  # 宛先違いとされたまま承認したことも残る
-    assert "[確認] 承認した候補のうち、元の発言が「宛先違い」とされているもの 1 件（/list 済）" in shown and "承認済み（d003 の下）" in shown
+    assert "[確認] 承認した候補のうち、元の発言が「宛先違い」とされているもの 1 件（/list 済）" in shown and "承認済み（d003 として登録）" in shown
     assert "[確認] この発言は「宛先違い」とされています" in room.cli("list")[1] and room.json("list")["counts"]["approved_misdirected"] == 1
 
 
@@ -1159,7 +1592,7 @@ def test_what_was_approved_from_the_same_utterance_is_shown(room):
 
 def test_the_reason_of_a_change_is_kept(room):
     ninety, form = room.key(NINETY), room.key(FORM)
-    shown = room.type(f"/edit {ninety} 理由 記事にも使うため", f"/approve {ninety} replace d001", "y", f"/approve {form} end d002", "y")
+    shown = room.type(f"/edit {ninety} 理由 記事にも使うため", f"/approve {ninety} replace d001", OK, f"/approve {form} end d002", OK)
     first, second = room.state()["proposals"]["dp001"], room.state()["proposals"]["dp002"]
     assert "理由：「記事にも使うため」（直しました。AI の読み取り：記録なし）" in shown and "終了の理由：「ツールで読みやすいからです」（利用者の発言の抜き出し）" in shown
     assert (first["change_reason"], second["change_reason"]) == ("記事にも使うため", "ツールで読みやすいからです")
@@ -1199,7 +1632,7 @@ def test_a_disapproved_candidate_is_counted_apart(room):
     talk_more(room, {"保存期間の考え方を決めました": [{"statement": "保存期間を長めにする。"}]}, links=[("保存期間を長めに", KEEP, "related")])
     before = room.json("list")["counts"]
     assert (before["related"], before["loose"], before["merged"], before["stages"]["2"], before["stages"]["3"]) == (1, 1, 1, 2, 1)
-    room.type(f"/disapprove {' '.join(map(room.key, ('保存期間を長めにする。', STOP, FORM)))}", "y")
+    room.type(f"/disapprove {' '.join(map(room.key, ('保存期間を長めにする。', STOP, FORM)))}", OK)
     after = room.json("list")["counts"]
     assert (after["related"], after["loose"], after["merged"], after["stages"]["2"], after["stages"]["3"], after["disapproved"]) == (0, 0, 1, 1, 0, 3)
     items = {t["statement"]: t for t in room.json("list")["topics"]}
@@ -1223,21 +1656,22 @@ def test_two_readings_of_the_same_words_are_told_apart_by_what_they_point_to(roo
     told, = book.before(book.events[room.key("期間は90日。")])["registered"]
     assert (told["id"], told["reread"]) == ("d003", False)  # 同じ言葉でも、別の件。同じ所の候補とは言わない
     shown = room.type(f"/approve {room.key('期間は90日。')} {room.key(FORM)}")
-    assert "以上の 2 件を登録しますか？（y/N）" in shown
+    assert "以上の 2 件を登録しますか？ 実行するなら、確認コード" in shown
     room.read_again({**READS, **reads})
     assert room.verdicts() == {"色は赤。": cand.APPROVED}
 
 
-def test_two_readings_joined_into_one_are_shown_again(room):
+@pytest.mark.parametrize("joined", ["音も光も使わない。", "音は使わない。"])
+def test_two_readings_joined_into_one_are_shown_again(room, joined):
     reads = {"通知は音も光も使いません": [{"statement": "音は使わない。"}, {"statement": "光は使わない。"}]}
     talk_more(room, reads)
     room.approve("音は使わない。")
-    room.read_again({**READS, "通知は音も光も使いません": [{"statement": "音も光も使わない。"}]})
-    assert room.verdicts() == {} and "[確認] 前に、同じ所の候補から承認した、登録済みの判断 d003" in room.type(f"/show {room.key('音も光も使わない。')}")
+    room.read_again({**READS, "通知は音も光も使いません": [{"statement": joined}]})
+    assert room.verdicts() == {} and "[確認] 前に、同じ所の候補から承認した、登録済みの判断 d003" in room.type(f"/show {room.key(joined)}")
 
 
 def test_what_was_said_before_does_not_bring_a_disapproved_candidate_back(room):
-    room.type(f"/disapprove {room.key(FORM)}", "y")
+    room.type(f"/disapprove {room.key(FORM)}", OK)
     talk_more(room, {"形式は前から1行1件です": [{"statement": "形式は前から同じ。"}]}, start="2026-12-10T00:00", links=[("1行1件のファイル", "前から同じ", "related"), ("前から同じ", "1行1件のファイル", "related")])
     book = room.book()
     assert room.key(FORM) in book.state()[1].near[room.key("形式は前から同じ。")] and room.must() == {AIM: ["purpose"], NINETY: ["registered"]}

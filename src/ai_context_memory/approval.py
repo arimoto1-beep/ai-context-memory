@@ -5,23 +5,25 @@ Desk.record（「承認しない」の記録）だけで、判断のログへ書
 
     Request   人が選んだこと（どの候補を、どうするか）
     prepare   → Prepared（見せる文面 lines・prompt と、書くもの drafts）
-    y         → 保存先から読み直して、もう一度 prepare する。前と少しでも違えば、書かない
+    承認      → 見せた確認コードが入力されたら、保存先から読み直して、もう一度 prepare する。前と少しでも違えば、書かない
 
 決まり（docs/approval.md）:
-- AI の読み取りや結び付けだけでは、登録も変更もしない。書くのは、人が候補を選び、見せた文面に y を答えたものだけ
+- AI の読み取りや結び付けだけでは、登録も変更もしない。書くのは、人が候補を選び、見せた文面の確認コードを入力したものだけ
 - 登録済みの判断を変えるのは、1件ずつ。どの判断を、どう変えるかは、人が選ぶ（AI が結んだ相手を、自動で対象にしない）
 - まだ決まっていないもの、「宛先違い」とされたもの、個別の作業の目的は、まとめて承認できない（1件ずつなら、注意を見たうえで承認できる）
 - 登録する文面・理由・時期は、見せたものと同じ文字列だけを書く。直したときは、AI の元の文も残す
+- 承認は、見せた内容と、見せた相手（関係する登録済みの判断）にだけ効く。相手も出典に残し（about）、後の読み取りで加わった相手を、承認済みとしない
 """
 
 import math
 import unicodedata
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import candidates as cand
 from . import decisions as dm
 from . import devlog, intake
+from .confirmation import with_code
 from .locking import LockBusy
 
 MAX_AT_ONCE = 10  # 1回の y で扱う候補の数
@@ -66,7 +68,7 @@ class Request:
 
 @dataclass
 class Prepared:
-    """見せるものと、y のときに書くもの。同じ値なら、見せたときと内容が変わっていない。"""
+    """見せるものと、承認されたときに書くもの。同じ値なら、見せたときと内容が変わっていない。"""
 
     kind: str
     name: str  # 記録に残す、対象の名前
@@ -80,6 +82,10 @@ class Prepared:
     @property
     def presented(self):
         return "\n".join([*self.lines, self.prompt])
+
+    def with_code(self, code):
+        """（y/N）の代わりに、確認コードで答える文面にしたもの。記録に残す文面も、見せるものと同じにする。"""
+        return replace(self, prompt=with_code(self.prompt, code), drafts=[(with_code(shown, code), events) for shown, events in self.drafts])
 
     def events(self, approval_input, timestamp):
         """判断のログに書くイベント。承認した登録と変更に、見せた文面と入力を付ける。"""
@@ -177,9 +183,19 @@ class _View:
     def about(self, event):
         """AI の読み取りで、この候補が受けている登録済みの判断。(その下にまとめられているもの, 変える・やめる・採らないと読まれたもの, 結ばれているもの全部)。"""
         inside = {k for k in self.state.places(event.id) if k in self.registered}
-        ending = cand.touches(event, self.events, self.state, cand.STATE_LABELS if event.event == "change" else ()) if event.event in cand.ENDING else set()
+        ending = cand.aims(event, self.events, self.state)[1]
         linked = {k for ref, *_ in (*event.follows, *event.same, *event.relations) for k in self.state.places(ref) if k in self.registered}
         return inside, ending, inside | ending | linked
+
+    def reach(self, event):
+        """AI が、直接か、ほかの発言を通して結んでいる、登録済みの判断の全部。文面で見せる（出典に残す相手は、この中に入る）。"""
+        topic = self.topic(event)
+        related = cand.topic_json(topic, self.events, self.state)["related_registered"] if topic else ()
+        return {*self.about(event)[2], *cand.aims(event, self.events, self.state)[0], *related}
+
+    def source(self, event):
+        """AI が結んでいる相手（about）も付けた出典。後の読み取りで相手が変わったとき、この確認が当てはまらないと分かるように（candidates.shifted）。"""
+        return {**source_of(event), "about": self.order(cand.aims(event, self.events, self.state)[0])}
 
     def reading_lines(self, event):
         """元の読み取り。引用のある行の全体・AI の案・会話での状態・後の発言・印。"""
@@ -189,9 +205,12 @@ class _View:
     def topic(self, event):
         return self.state.topics.get(event.id)
 
+    def before(self, event):
+        return self.book.before(event, self.events, self.state)
+
     def reread(self, event):
-        """前に、同じ所の候補から承認した、登録済みの判断（読み直しなどで、対応が決まらないもの）。同じ件を、二重に登録しないため。"""
-        return [d["id"] for d in self.book.before(event)["registered"] if d["reread"]]
+        """前に、同じ所の候補から承認した、登録済みの判断（いまの読み取りは、承認したものと違う）。同じ件を、二重に登録しないため。"""
+        return list(dict.fromkeys(d["id"] for d in self.before(event)["registered"] if d["reread"]))
 
     def label(self, key):
         """登録済みの判断の1行。"""
@@ -236,7 +255,8 @@ def _approve(book, request):
         if how != END:
             same = next((k for k, d in view.registered.items() if d["kind"] == event.kind and d["status"] in LIVING
                          and dm._same_statement(d["statement"], values[STATEMENT])), None)
-            _need(same is None, f"同じ内容の{dm.KIND_LABELS[event.kind]}があるので、登録しません: {same and view.label(same)}（候補 {event.id}）")
+            _need(same is None, f"同じ内容の{dm.KIND_LABELS[event.kind]}があるので、登録しません: {same and view.label(same)}（候補 {event.id}）"
+                                + "。新しく登録せずに、対象をやめるだけなら end を選んでください" * (how in CHANGES))
         events = _draft(view, event, values, how, target, book.project)
         block = _block(view, event, values, how, target, events)
         if how == END and edits.keys() - {REASON}:
@@ -251,10 +271,12 @@ def _check_open(view, event):
     """もう承認したものを、重ねて登録しない。"""
     verdict = view.state.reviewed.get(event.id)
     if verdict and verdict["status"] == cand.APPROVED:
-        raise ApprovalError(f"候補 {event.id} は、承認済みです（{verdict['decision']}）。やり直すなら、先に /revert で登録か変更を取り消してください")
+        done = "・".join(cand._approved_as(a) for a in verdict["approvals"])
+        raise ApprovalError(f"候補 {event.id} は、承認済みです（{done}）。やり直すなら、先に /revert で登録か変更を取り消してください")
     if verdict and verdict["status"] == cand.WAITING:
-        raise ApprovalError(f"候補 {event.id} は、前に承認した変更の確定を取り消し、確認待ちです（{verdict['proposal']}）。"
-                            f"もう一度確定するには /confirm {verdict['proposal']}、やめるには /reject {verdict['proposal']}")
+        proposal = next(a["proposal"] for a in verdict["approvals"] if a["proposal"])
+        raise ApprovalError(f"候補 {event.id} は、前に承認した変更の確定を取り消し、確認待ちです（{proposal}）。"
+                            f"もう一度確定するには /confirm {proposal}、やめるには /reject {proposal}")
 
 
 def _check_new(view, event, count):
@@ -307,14 +329,14 @@ def _values(event, edits, how):
 
 
 def _draft(view, event, values, how, target, project):
-    """判断のログに書くイベント（日時・見せた文面・入力は、y のときに付ける）。"""
+    """判断のログに書くイベント（日時・見せた文面・入力は、承認のときに付ける）。"""
     ids = {"d": list(view.ledger["decisions"]), "dc": list(view.ledger["changes"]), "dp": list(view.ledger["proposals"])}
 
     def new_id(prefix):
         ids[prefix].append(dm._next_id(prefix, ids[prefix]))
         return ids[prefix][-1]
     common = {"project": project, "evidence": "\n".join(q["quote"] for q in event.evidence), "uttered_at": event.at.astimezone().isoformat()}
-    source, events, made = source_of(event), [], None
+    source, events, made = view.source(event), [], None
     if how != END:
         inside, ending, _ = view.about(event)
         beside = view.order(k for k in inside | ending if view.registered[k]["status"] == dm.STATUS_ACTIVE) if how == ADD else []
@@ -352,7 +374,7 @@ def _block(view, event, values, how, target, events):
     if how == END:
         lines = [f"{dm.name_of(target)} を終了します（新しい{kind}は登録しません）",
                  f"  いまの{kind}：{view.label(target['id'])}",
-                 f"  終了の理由：{_quoted(values[REASON])}{_edited(event, values, REASON)}", f"  {target['id']} の{KEPT}"]
+                 f"  終了の理由：{_quoted(values[REASON])}{_edited(event, values, REASON)}", f"  {target['id']} の{KEPT}", *_untouched(view, event, target)]
     else:
         lines = [f"{kind} {changed} として登録する内容" + (f"（{target['id']} を{VERBS[how]}ます）" if how in CHANGES else "")]
         lines += [f"  いまの{kind}：{view.label(target['id'])}"] if target else []
@@ -364,7 +386,7 @@ def _block(view, event, values, how, target, events):
         lines += [f"  {FIELD_LABELS[k]}：{_quoted(values[k])}{_edited(event, values, k)}" for k in (REASON, WHEN)]
         if how in CHANGES:
             state = dm.STATUS_LABELS[dm.RESULT_STATUS[how]]
-            lines.append(f"  {target['id']} は「{state}」になります。{KEPT}")
+            lines += [f"  {target['id']} は「{state}」になります。{KEPT}", *_untouched(view, event, target)]
         elif how != NEW:
             beside = events[0]["related"] or (events[0].get("purpose") or {}).get("related") or []
             lines.append(f"  {'・'.join(beside) or 'いまある判断'} は、有効なまま残します")
@@ -375,6 +397,12 @@ def _block(view, event, values, how, target, events):
               f"{title}：見つかりませんでした（AI の結び付け・同じ発言・文の近さで探しました。無いとは限りません）"]
     lines += [f"  {view.label(k)}：{'・'.join(why)}" for k, why in near.items()]
     return lines + [f"[注意] {text}" for text in _cautions(view, event, values, how, target)]
+
+
+def _untouched(view, event, target):
+    """AI は変えると読んでいるのに、この承認では変えない判断。変えないことも、承認する内容なので、名指しで見せる。"""
+    rest = [k for k in view.order(view.about(event)[1]) if k != target["id"] and view.registered[k]["status"] in LIVING]
+    return [f"  {k} は、変えません（AI は、この発言を、{k} への「{cand.EVENT_LABELS[event.event]}」とも読んでいます）" for k in rest]
 
 
 def _quoted(text):
@@ -394,16 +422,14 @@ def _edited(event, values, name):
 
 def _near(view, event, target):
     """関係しそうな登録済みの判断 {ID: [見つけた理由]}。見せるだけで、登録してよいかも、対象も、ここでは決めない。"""
-    found, topic = {}, view.topic(event)
-    inside, ending, linked = view.about(event)
-    related = cand.topic_json(topic, view.events, view.state)["related_registered"] if topic else ()
+    found, (inside, ending, linked) = {}, view.about(event)
     grams = {k: cand._grams(d["statement"]) for k, d in view.registered.items() if d["kind"] == event.kind}
     mine = cand._grams(event.statement)
     likeness = {k: len(mine & g) / (math.sqrt(len(mine) * len(g)) or 1) for k, g in grams.items()}
     close = [k for k in sorted(likeness, key=likeness.get, reverse=True) if likeness[k] >= NEAR_STATEMENT][:MAX_NEAR]
-    before = [d["id"] for d in view.book.before(event)["registered"]]
+    before = list(dict.fromkeys(d["id"] for d in view.before(event)["registered"]))
     for keys, why in ((inside, "AI が、この下にまとめた"), (ending, f"AI が、これへの「{cand.EVENT_LABELS[event.event]}」と読んだ"), (linked - inside - ending, "AI が結んだ"),
-                      (set(related) - linked - inside - ending, "AI が、ほかの発言を通して結んだ"), (before, "同じ発言から承認した"), (close, "文が近い")):
+                      (view.reach(event) - linked, "AI が、ほかの発言を通して結んだ"), (before, "同じ発言から承認した"), (close, "文が近い")):
         for key in keys:
             if target is None or key != target["id"]:
                 found.setdefault(key, []).append(why)
@@ -414,8 +440,8 @@ def _cautions(view, event, values, how, target):
     """承認する前に、人が気づくべきこと。"""
     verdict, topic, label = view.state.reviewed.get(event.id), view.topic(event), cand.EVENT_LABELS[event.event]
     notes = {n["type"] for n in topic.notes} if topic else set()
-    before = view.book.before(event)["disapproved"]
-    linked = view.about(event)[2]
+    before, again = view.before(event)["disapproved"], view.reread(event)
+    linked = {*view.about(event)[2], *again}
     waiting = [p["proposal_id"] for p in dm.open_proposals(view.ledger, view.book.project) if target and target["id"] == p["target_decision_id"]]
     purpose, nature = event.kind == cand.PURPOSE, values.get(NATURE)
     checks = [
@@ -436,7 +462,8 @@ def _cautions(view, event, values, how, target):
         (waiting, f"この対象には、ほかの確認待ちの変更があります（{'・'.join(waiting)}）。この変更を確定すると、そちらは確定できなくなります"),
         (verdict, f"この候補は、前に「承認しない」としています（{(verdict or {}).get('review')}）。承認すると、登録が優先されます"),
         (before, f"前に、同じ所の候補を「承認しない」としています（{'・'.join(d['review'] for d in before)}）"),
-        (view.reread(event), f"前に、同じ所の候補を承認しています（{'・'.join(view.reread(event))}）。同じ内容なら、登録すると二重になります")]
+        (again, f"前に、同じ所の候補を承認しています（{'・'.join(again)}）。いまの読み取りは、そのとき承認したものと違います"
+                + "。同じ内容なら、登録すると二重になります" * (how in (NEW, ADD, EMPHASIS)))]
     return [text for found, text in checks if found]
 
 
@@ -455,10 +482,12 @@ def _disapprove(book, request):
         _need(not verdict, f"候補 {event.id} は、もう「承認しない」としています（{(verdict or {}).get('review')}）")
     memo = clean(request.text, "メモ") if request.text else None
     lines = [f"「承認しない」と記録する候補 {len(chosen)} 件"]
-    lines += [line for event in chosen for line in view.reading_lines(event)]
+    for event in chosen:
+        lines += [*view.reading_lines(event), f"  AI が結んでいる登録済みの判断：{'・'.join(view.order(view.reach(event))) or 'なし'}（この記録では、どれも変わりません）"]
+        lines += [f"  前に、同じ所の候補から承認した {'・'.join(view.reread(event))} も、そのままです"] * bool(view.reread(event))
     lines += [f"メモ：{_quoted(memo)}", f"{NOT_DELETED}。一覧に「{cand.VERDICT_LABELS[cand.DISAPPROVED]}」と示し、必ず見るものからは外します。後から取り消せます"]
     # 見せたときに関係していたできごとも残す。後から新しく結ばれた「決定」「変更」「維持」を、もう一度見せるため
-    listed = [{**source_of(e), "around": sorted(view.state.near.get(e.id, ()))} for e in chosen]
+    listed = [{**view.source(e), "around": sorted(view.state.near.get(e.id, ()))} for e in chosen]
     return Prepared(DISAPPROVE, "・".join(e.id for e in chosen), lines, "「承認しない」と記録しますか？（y/N）", book.ledger.transactions, listed=listed, memo=memo)
 
 

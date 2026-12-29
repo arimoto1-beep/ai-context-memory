@@ -88,7 +88,7 @@ EVENT_ADD = "add"  # 判断の登録（status は active か pending）
 EVENT_CHANGE = "change"  # 終了・置き換え・訂正の実行（mode が auto なら自動、confirmed なら確認で実行）
 EVENT_PROPOSE = "propose"  # 終了・置き換え・訂正の確認待ちを作った
 EVENT_REVERT = "revert"  # 登録・変更の取り消し
-# MVP22: 確認待ち（終了・置き換え・訂正の提案）の却下。利用者が /reject で y を答えたときだけ書く。
+# MVP22: 確認待ち（終了・置き換え・訂正の提案）の却下。利用者が /reject で承認したときだけ書く。
 # **このイベントのあるログは、MVP21 以前のコードでは読めない**（知らない種類のイベントは、ログ全体を読めないものにする）
 EVENT_REJECT = "reject"
 EVENTS = (EVENT_ADD, EVENT_CHANGE, EVENT_PROPOSE, EVENT_REVERT, EVENT_REJECT)
@@ -311,7 +311,8 @@ def _check_candidate(event):
     _require(isinstance(candidate, dict)
              and all(_filled(candidate.get(k)) for k in ("id", "session_id", "utterance_id", "event", "statement"))
              and _one_of(candidate.get("kind"), KIND_LABELS)
-             and re.fullmatch("[0-9a-f]{64}", str(candidate.get("content_sha256"))), "候補の出典（candidate）")
+             and re.fullmatch("[0-9a-f]{64}", str(candidate.get("content_sha256")))
+             and isinstance(candidate.get("about", []), list) and all(map(_filled, candidate.get("about", []))), "候補の出典（candidate）")
     said, pointed = candidate.get("evidence"), candidate.get("ai")
     _require(isinstance(said, list) and said and isinstance(pointed, list) and all(map(_is_quote, said + pointed)), "候補の引用")
     # 表示に使う根拠の発言（evidence）が、出典を確かめられる引用と食い違わないようにする

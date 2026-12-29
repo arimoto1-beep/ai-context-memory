@@ -14,7 +14,7 @@ from .chat import (
 )
 from . import decisions as decision_memory
 from . import sources
-from .confirmation import QUESTION_SOURCE_PENDING, ConfirmationError
+from .confirmation import QUESTION_SOURCE_PENDING, Codes, ConfirmationError
 from .decisions import DecisionError
 from .history import HistoryError
 from . import events as primary
@@ -106,17 +106,17 @@ def run(session, input_fn=input, output_fn=print):
 
         session.begin_turn()
         if session.awaiting_decision:
-            # 判断の確認・取り消しの実行前の確認。y 以外の入力（コマンドを含む）は、すべて「実行しない」
+            # 判断の確認・取り消しの実行前の確認。承認の入力（y。端末では確認コード）以外は、コマンドを含めて、すべて「実行しない」
             report_decision(session.approve_decision(user_text), output_fn)
             continue
 
         if session.awaiting_revert:
-            # 取り消しの実行前の確認。y 以外の入力（コマンドを含む）は、すべて「実行しない」
+            # 取り消しの実行前の確認。承認の入力以外は、コマンドを含めて、すべて「実行しない」
             report_revert(session.approve_revert(user_text), output_fn)
             continue
 
         if session.awaiting_approval:
-            # 置換の実行前の確認。y 以外の入力（コマンドを含む）は、すべて「実行しない」
+            # 置換の実行前の確認。承認の入力以外は、コマンドを含めて、すべて「実行しない」
             report_confirmation(session.approve(user_text), output_fn)
             continue
 
@@ -1236,7 +1236,8 @@ def main(argv=None):
 
         try:
             desk = approval_cli.open_desk(os.environ.get("ACM_CANDIDATES_DIR"), os.environ.get("ACM_DEVLOG_DIR"),
-                                          os.environ.get("ACM_DECISIONS_FILE") and decision_path, project, terminal=sys.stdin.isatty())
+                                          os.environ.get("ACM_DECISIONS_FILE") and decision_path, project,
+                                          at_terminal=sys.stdin.isatty() and sys.stdout.isatty())
         except approval_cli.ReviewError as e:
             print(f"[エラー] {e}")
             return 1
@@ -1343,5 +1344,7 @@ def _main_session(
         print(f"作業記憶を読み込みました（{count_items(session.working_memory)}項目）。")
     for line in working_memory_scope_lines(session):
         print(line)
+    if sys.stdin.isatty():
+        session.codes = Codes()  # 端末は、先に打たれた文字を溜めておくので、承認は、文面と一緒に見せた確認コードで答える（パイプなどでは、これまでどおり y）
     run(session)
     return 0

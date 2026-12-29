@@ -4,8 +4,9 @@
 
 - AI は呼ばない（NoAI）。ふつうの文を打っても、AI にも記録にも送らない。会話からの自動の登録も起きない
 - 見せる内容と書く内容は approval.py にある。書き込みは、対話の CLI と同じ ChatSession だけが行う（起動時の点検・ロック・
-  一次記憶への先書き・y/N・取り消しを、そのまま使う）
-- 登録も変更も、見せた文面に y と答えたときだけ。ほかの入力・空の入力・中断では、何も変えない
+  一次記憶への先書き・承認の入力の確かめ・取り消しを、そのまま使う）
+- 登録も変更も、見せた文面の最後にある確認コード（毎回変わる。confirmation.Codes）を入力したときだけ。ほかの入力・空の入力・中断では、
+  何も変えない。文面を見せる前に打たれていた文字や、まとめて貼り付けた行では、承認にならない
 - 見るだけの操作（/list など）は、記録に残さない
 """
 
@@ -18,6 +19,7 @@ from . import candidates as cand
 from . import cli, devlog, sources
 from . import decisions as dm
 from .chat import CONFIRMATION_APPLIED, CONFIRMATION_DECLINED, CONFIRMATION_FAILED, DECISION_KIND_LABELS, REVIEW_KINDS
+from .confirmation import Codes
 from .llm import LLMError
 
 PLACES = {"候補の保存先": "ACM_CANDIDATES_DIR", "取り込み済みの会話の保存先": "ACM_DEVLOG_DIR"}
@@ -32,18 +34,18 @@ CANDIDATE_ID = re.compile(r"ex-[0-9a-f]+\.\d+")  # 候補の ID（呼び出し�
 NONE_WORDS = ("-", "なし")
 RESET_WORDS = ("reset", "戻す")
 NEXT_WORD = re.compile(r"[\s、,]*([^\s、,]+)")  # 番号の並びの、次の1つ
-REVIEWED_WORDS, MERGED_WORDS = ("済", "確認済み"), ("まとめ",)
+REVIEWED_WORDS, MERGED_WORDS, LAPSED_WORDS = ("済", "確認済み"), ("まとめ",), ("読み直し",)
 
 HELP = """\
 見る（何も残りません）
   /review            必ず見るもの（/review all なら、関係する決定と、結ばれなかった「変更」なども）
   /list              そのほかの、続く方針の決定など（新しい順。続きは /more）
   /list 4            残りの候補。/list まとめ は、登録済みの判断の下にまとめた発言、/list 済 は、確かめた候補
-  /list 言葉         その言葉のある読み取り
+  /list 読み直し     前に承認したが、いまの読み取りは内容か相手が違うもの。/list 言葉 は、その言葉のある読み取り
   /show 番号         1件の経緯・根拠（/show d001 で、登録済みの判断）
   /source 番号       元の発言の全文と、指していた AI の回答
   /decisions [d001]  登録済みの判断と目的。/pending は、確認待ちの変更
-承認する（文面を見せるので、y で登録。ほかの入力では、何も変わりません）
+承認する（文面の最後に出る確認コードを入力すると、登録。ほかの入力では、何も変わりません）
   /approve 1 3 5              新しい判断・目的の追加として登録（10 件まで）
   /approve 2 add              登録済みの判断に結ばれた候補を、いまの判断を残して、別の判断として登録
   /approve 2 replace d001     d001 を、この候補で置き換える（correct なら訂正、end なら終了。どれも1件ずつ）
@@ -75,7 +77,7 @@ class ReviewError(Exception):
     """始められない・受け付けられない理由。メッセージはそのままユーザーに表示できる。"""
 
 
-def open_desk(store, devlog_store, decisions_path, project, terminal):
+def open_desk(store, devlog_store, decisions_path, project, at_terminal):
     """確認専用の起動の、場所を確かめる。どれも推測しない。確かめられなければ ReviewError。"""
     for (label, option), value in zip(PLACES.items(), (store, devlog_store)):
         if not value:
@@ -86,9 +88,9 @@ def open_desk(store, devlog_store, decisions_path, project, terminal):
         raise ReviewError("判断のログのファイルを、環境変数 ACM_DECISIONS_FILE で指定してください（ふつうの対話の既定の場所は使いません）")
     if project is None:
         raise ReviewError("プロジェクトを、環境変数 ACM_PROJECT で指定してください（推測しません）")
-    if not terminal:
-        # 誤って別のプログラムの出力などを流し込まないため。人が承認したことを保証する仕組みではない
-        raise ReviewError("確認専用の起動は、端末から直接使ってください（標準入力が端末ではありません）")
+    if not at_terminal:
+        # 誤って別のプログラムの出力などを流し込まないため。文面が画面に出ないまま、答えを受け取らないため。人が承認したことを保証する仕組みではない
+        raise ReviewError("確認専用の起動は、端末から直接使ってください（標準入力か標準出力が、端末ではありません）")
     try:
         place = cand.safe_store(store, devlog_store, decisions_path)
     except cand.CandidateError as e:
@@ -97,8 +99,8 @@ def open_desk(store, devlog_store, decisions_path, project, terminal):
 
 
 def run_review(session, desk, input_fn=input, output_fn=print):
-    """確認専用の対話。終了コードを返す。"""
-    session.desk = desk
+    """確認専用の対話。終了コードを返す。承認は、いつも確認コードで答える。"""
+    session.desk, session.codes = desk, Codes()
     screen, code = Screen(session, desk, output_fn), 0
     try:
         screen.start()
@@ -163,7 +165,7 @@ class Screen:
             if waiting and not text:
                 self.say(*(f"[中止] {w}" for w in self.session.cancel_decision("何も入力されませんでした")))
             elif waiting:
-                # y 以外の入力（コマンドを含む）は、すべて「実行しない」
+                # 確認コードのほかの入力（コマンドを含む）は、すべて「実行しない」
                 self.session.begin_turn()
                 self.report(waiting, self.session.approve_decision(text))
             elif text:
@@ -209,6 +211,8 @@ class Screen:
         by_event = {k: i for i in items for k in i["events"]}
         if word in REVIEWED_WORDS:
             title, keys = "確かめた候補", {k for i in items for k in i["reviewed"]}
+        elif word in LAPSED_WORDS:
+            title, keys = cand.LAPSED_NOTE, {k for i in items for k in i["lapsed"]}
         elif word in MERGED_WORDS:
             title = "登録済みの判断の下にまとめた発言"
             keys = {k for i in items if i["origin"] == cand.LEDGER for k in i["events"][1:] if k not in i["must"] and k not in i["reviewed"]}
@@ -220,16 +224,23 @@ class Screen:
             title, keys = f"「{rest}」のある読み取り", {e.id for e in found}
         chosen = sorted((events[k] for k in keys), key=lambda e: e.order, reverse=True)
         self.say(f"## {title} {len(chosen)} 件（新しい順）")
-        self.rest = [self._row(e, by_event[e.id]) for e in chosen]
+        self.rest = [self._row(e, by_event[e.id], events) for e in chosen]
         self.more()
 
-    def _row(self, event, item):
-        verdict = item["reviewed"].get(event.id)
-        state = cand._standing(cand.READING, item["state_label"], (), verdict) if item["id"] == event.id else \
-            f"{cand.EVENT_LABELS[event.event]}・{cand.VERDICT_LABELS[verdict['status']] if verdict else cand.UNREVIEWED}"
-        inside = f"（{item['id']} の下）" if item["id"] != event.id and item["origin"] == cand.LEDGER else ""
+    def _row(self, event, item, events):
+        """1件の行。承認済みなら、何を承認したか（どの判断を、どう変えたか）と、AI の文と違うときは、承認した文も示す。「」の中の文は、AI の読み取り。"""
+        verdict, lapsed = item["reviewed"].get(event.id), item["lapsed"].get(event.id, ())
+        state = cand._standing(cand.READING, item["state_label"], (), verdict, bool(lapsed)) if item["id"] == event.id else \
+            f"{cand.EVENT_LABELS[event.event]}・{cand._checked(verdict, bool(lapsed))}"
+        done = verdict["approvals"] if verdict else ()
+        later = f"。後から「承認しない」とも記録 {verdict['review']}" if done and cand.closed_later(verdict) else ""
+        inside = (f"（{'・'.join(map(cand._approved_as, done))}{later}）" if done else
+                  f"（{item['id']} の下）" if item["id"] != event.id and item["origin"] == cand.LEDGER else "")
         kind = "目的・" * (event.kind == cand.PURPOSE)
-        return event.id, f"{kind}{state}{inside} {cand._local(event.at)}「{event.statement}」"
+        rest = [f"。承認した文「{a['statement']}」" for a in done if a["statement"] and a["statement"] != " ".join(event.statement.split())]
+        rest += ["。この文は登録していません"] * bool(done and not any(a["statement"] for a in done))  # 終了だけを承認したもの
+        rest += [f"。前に承認したもの：{k}「{events[k].statement}」" for k in lapsed]
+        return event.id, f"{kind}{state}{inside} {cand._local(event.at)}「{event.statement}」{''.join(rest)}"
 
     def more(self, rest=""):
         if not self.rest:
@@ -385,7 +396,7 @@ class Screen:
         self.say(*(f"[警告] {w}" for w in self.session.record_command(self.typed)))
 
     def ask(self, start, label):
-        """文面を見せて、y/N を待つ。見せられないときは、理由を示して、何も待たない。"""
+        """文面と確認コードを見せて、答えを待つ。見せられないときは、理由を示して、何も待たない。"""
         started = start()
         self.record()
         try:
@@ -396,7 +407,7 @@ class Screen:
         self.session.mark_decision_presented()
 
     def report(self, waiting, result):
-        """y/N の結果。"""
+        """承認の入力の結果。"""
         label = DECISION_KIND_LABELS[result.kind]
         if result.kind not in REVIEW_KINDS:
             cli.report_decision(result, self.say)
@@ -405,6 +416,7 @@ class Screen:
             if result.kind == "revert":
                 self._after_revert(result.event)
         elif result.status == CONFIRMATION_DECLINED:
+            self.say(*(f"[確認] {w}" for w in result.warnings))
             self.say(f"[{label}] 実行しませんでした。何も変わっていません（候補は未確認のままです）" if result.kind != "restore" else
                      f"[{label}] 実行しませんでした。「承認しない」のままです")
             return
@@ -466,6 +478,8 @@ def _rest_lines(data):
         lines.append(f"確かめた候補：承認済み {counts['approved']} 件・承認しなかった {counts['disapproved']} 件（/list 済）")
     if counts["approved_misdirected"]:
         lines.append(f"[確認] 承認した候補のうち、元の発言が「宛先違い」とされているもの {counts['approved_misdirected']} 件（/list 済）")
+    if counts["lapsed"]:
+        lines.append(f"[確認] {cand.LAPSED_NOTE} {counts['lapsed']} 件（/list 読み直し）。前の登録は変わっていません")
     return [*lines, _loose_line(counts)]
 
 
