@@ -661,7 +661,7 @@ def plan_rejection(state, proposal_id, approval_input, presented, timestamp):
 def describe_rejection(state, proposal):
     """却下の確認で表示する内容。"""
     target = state["decisions"].get(proposal["target_decision_id"])
-    lines = [f"発言（全文）: {proposal.get('utterance') or proposal.get('evidence')}"]
+    lines = _said_lines(proposal)
     operation = OPERATION_LABELS[proposal["operation"]]
     named = name_of(target) if target is not None else f"判断 {proposal['target_decision_id']}"
     action = f"確認待ち {proposal['proposal_id']}（{named} の{operation}）を却下します"
@@ -1017,10 +1017,17 @@ def plan_confirmation(state, proposal_id, approval_input, presented, timestamp):
     }
 
 
+def _said_lines(proposal):
+    """確認待ちの元の発言。会話の候補から承認したものには、発言の全文が無いので、抜き出しだと分かるようにする。"""
+    if proposal.get("utterance"):
+        return [f"発言（全文）: {proposal['utterance']}"]
+    return [f"発言の抜き出し（全文は、取り込んだ会話にあります）: {proposal.get('evidence')}"]
+
+
 def describe_proposal(state, proposal):
     """確認で表示する内容。発言の全文（抜き出した部分だけでは、否定・伝聞などの文脈が見えないため）と、実行する内容。"""
     target = state["decisions"][proposal["target_decision_id"]]
-    lines = [f"発言（全文）: {proposal.get('utterance') or proposal.get('evidence')}"]
+    lines = _said_lines(proposal)
     if proposal.get("end_evidence"):
         lines.append(f"終了・変更を述べた部分（AIの抜き出し）: {proposal['end_evidence']}")
     if proposal.get("context_evidence"):

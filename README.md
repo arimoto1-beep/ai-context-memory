@@ -37,7 +37,9 @@ ai-context-memory bind-mirrors --apply --plan <計画の指紋>        # 対応�
 
 **D3 の段階1（2026-12-29 に実装。実AI評価は行っていない）**：人が必ず見るものの一覧 `acm-candidates review` と、AI に渡す話題の絞り込み（[docs/candidates.md](docs/candidates.md)）。
 
-**D3 の段階2（2026-12-29 に実装）**：判断のログに、人の承認・方針の性質・目的・候補の出典を書けるようにし、開発AI へ渡す判断の 20 件の上限をなくしました。目的と判断の履歴 `acm-context history` も見られます。**候補や目的を承認して登録する操作（段階3）は、まだありません**（[docs/ledger.md](docs/ledger.md)）。
+**D3 の段階2（2026-12-29 に実装）**：判断のログに、人の承認・方針の性質・目的・候補の出典を書けるようにし、開発AI へ渡す判断の 20 件の上限をなくしました。目的と判断の履歴 `acm-context history` も見られます。詳しくは [docs/ledger.md](docs/ledger.md) にあります。
+
+**D3 の段階3（2026-12-29 に実装。独立レビューは、まだ受けていない）**：会話から AI が読み取った候補を、人が確かめて承認し、判断のログに登録する、確認専用の起動 `ai-context-memory review`（[使い方](#候補の承認ai-context-memory-review)）。AI は呼びません。承認していない候補は登録されず、すべての候補を確かめる必要もありません（[docs/approval.md](docs/approval.md)）。
 
 ## MVP21（記憶の所属管理とメンバー ID の基盤）
 
@@ -615,7 +617,7 @@ acm-candidates verify                                      # 点検（読み取�
 - 処理ごとのモデル・effort・上限は、`<保存先>/candidates.config.json` に書きます。既定のモデルはありません
 - 引用を原文と一字一句で照らし、根拠を確かめられない項目は落として、理由を示します。順序・日時・状態の計算は Python が行います
 - 判断には、方針の性質（恒久的な設計方針・継続的な運用方針・現時点の技術選択・一時的な運用方針・その作業限り・不明）を付けます。根拠の引用を確かめられなければ「不明」にします。会話での状態とも、人の承認とも別のものです
-- 候補を承認する操作は、まだありません。AI の読み取りには、いつも「未確認」と付けます
+- 候補を承認できるのは、`ai-context-memory review`（次の節）だけです。人が確かめていない AI の読み取りには、いつも「未確認」と付けます。人が確かめた結果（承認済み・承認しなかった）も、`list`・`review`・`show` に出ます
 - 登録済みの判断の状態は、判断のログだけで決まります。会話で変わったと読めたときは「変更の候補」として、その判断の下に示します
 - 検討中・保留の項目は、関係する決定があるだけでは「決まった」にせず、両方を示します
 - 会話で決定を「変更」したと読めても、前の決定は終わらせず、「終わったかは要確認」と示して、後の発言と並べます
@@ -626,6 +628,37 @@ acm-candidates verify                                      # 点検（読み取�
 - 途中で止まっても、次の実行で残りだけを読みます。読み終えた所は、`--redo` を付けない限り読み直しません。会話が続いても、前に読んだ分はそのまま使えます
 - 1回に渡す量には上限があります。候補が増えて入りきらなくなると、前の話題のうち、新しい発言に文の近いものと新しいものを選んで AI に渡し、渡さなかった件数を示します。登録済みの判断は省かないので、**それだけで上限を超えると止まります**（読み取った候補は残ります。[docs/candidates.md](docs/candidates.md) の 3.1・3.2）
 - AI の呼び出しは `claude -p` だけで、API キーは渡しません
+
+## 候補の承認（ai-context-memory review）
+
+D3 の段階3。`acm-candidates` が作った候補を人が確かめて、承認したものだけを判断のログに登録します。**AI は呼びません。** ふつうの文を打っても、AI にも記録にも送りません。
+
+```powershell
+$env:ACM_PROJECT = "sample"
+$env:ACM_DECISIONS_FILE = "D:\memory\decisions.jsonl"       # 判断のログ。ほかの保存先も、ふつうの対話と同じものを指定する
+$env:ACM_CANDIDATES_DIR = "D:\acm-candidates"               # acm-candidates の保存先
+$env:ACM_DEVLOG_DIR = "D:\acm-devlog"                       # acm-devlog の保存先（読むだけ）
+ai-context-memory review
+```
+
+| 操作 | すること |
+|---|---|
+| `/review`・`/review all` | 必ず見るもの。`all` なら、登録済みの判断に関係する決定と、結ばれなかった「変更」なども |
+| `/list`・`/list 言葉` | そのほかの候補、言葉で探す |
+| `/show 番号`・`/source 番号` | 経緯と根拠、元の発言の全文 |
+| `/approve 1 3 5` | 新しい判断・目的として登録する（10 件まで） |
+| `/approve 2 replace d001` | `d001` を置き換える（`correct` は訂正、`end` は終了。1件ずつ） |
+| `/edit 2 文 …` | 承認する前に直す |
+| `/purpose 文` | 当初の目的を、自分で書いて登録する |
+| `/disapprove 4 6` | 「承認しない」と記録する（判断のログには書かない） |
+| `/revert`・`/confirm`・`/reject`・`/pending`・`/decisions` | 取り消し、確認待ちの変更、登録済みの判断の一覧 |
+
+- 登録する文と、元の発言（引用のある行の全体）、AI の案、関係しそうな登録済みの判断、注意を見せてから、`y/N` を待ちます。**`y` のほかは、何も変えません**
+- 確かめない候補は、いつまでも「未確認」のまま残せます
+- `y` の後に、もう一度記録を読み直し、見せた文面と少しでも違えば、書きません
+- 登録済みの判断に関係すると読まれた候補は、置き換え・訂正・終了・別の判断として登録、のどれかを人が選ぶまで登録できません。同じ候補、同じ内容を、二重に登録することもできません
+- 登録も変更も、後から取り消せます。経緯は、判断のログに残ります
+- 端末から直接使います。端末での `y` は、本人が理解して承認したことを、機械的に保証するものではありません
 
 ## 開発AIとの読み取り連携（acm-context）
 
@@ -1569,10 +1602,12 @@ src/ai_context_memory/
   audit.py     acm-audit（MVP19）: AI を使わない読み取り専用の点検
   intake.py    acm-intake（MVP20）: 一次記憶の受付（1件1ファイルの排他的な作成、重複・食い違いの検出、反映の記録と確定処理のロック、点検）
   devlog.py    acm-devlog（D1）: 開発AIとの会話ログの取り込み（行の分類、対応表、前後のつながり、セッションの情報の版、点検）
-  candidates.py  acm-candidates（D2、D3 の段階1）: 会話からの判断・目的の候補の作成（区間、引用の照合、つなぎ、状態の計算、必ず見るものの一覧、呼び出しの記録と再開、点検）
+  candidates.py  acm-candidates（D2、D3 の段階1・3）: 会話からの判断・目的の候補の作成（区間、引用の照合、つなぎ、状態の計算、必ず見るものの一覧、呼び出しの記録と再開、点検）、人が確かめた結果の対応と「承認しない」の記録
+  approval.py  候補の承認（D3 の段階3）: 人が選んだことから、見せる文面と、判断のログに書くものを作る（何も書かない。画面とは切り離してある）
+  approval_cli.py  確認専用の起動 ai-context-memory review（D3 の段階3）: 画面の操作。AI は呼ばない。書くのは ChatSession
   locking.py   プロセス間の排他（MVP20）: OS のファイルロック。対話の CLI の起動時の書き込みロック、受付の確定処理のロック
   cli.py       対話ループ（入力・表示・終了・エラー表示）
   __main__.py  python -m ai_context_memory の入口
 tests/
-  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_candidates.py（D2、D3 の段階1） / test_ledger.py（D3 の段階2） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
+  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_candidates.py（D2、D3 の段階1） / test_ledger.py（D3 の段階2） / test_approval.py（D3 の段階3） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
 ```

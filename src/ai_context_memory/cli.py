@@ -330,7 +330,7 @@ def format_decisions_overview(session, decision_id=None):
         decision = next((d for d in items if d["id"] == decision_id), None)
         if decision is None:
             return [f"[判断] プロジェクト {project} に {decision_id} という判断はありません"]
-        lines = [f"[判断] {decision['id']}（{decision_memory.STATUS_LABELS[decision['status']]}）{decision['statement']}"]
+        lines = [_decision_line(decision), *_origin_lines(decision, state)]
         for key in ("reason", "targets", "effective_text", "evidence", "utterance", "context_evidence", "uttered_at",
                     "recorded_at", "updated_at", "supersedes", "superseded_by", "related"):
             value = decision.get(key)
@@ -354,9 +354,30 @@ def format_decisions_overview(session, decision_id=None):
         return lines
     if not items:
         return [f"[判断] プロジェクト {project} の判断は記録されていません"]
-    lines = [f"[判断] プロジェクト: {project}"]
-    for decision in items:
-        lines.append(f"[判断] {decision['id']}（{decision_memory.STATUS_LABELS[decision['status']]}）{decision['statement']}")
+    return [f"[判断] プロジェクト: {project}", *map(_decision_line, items)]
+
+
+def _decision_line(decision):
+    kind = "目的・" if decision["kind"] == decision_memory.KIND_PURPOSE else ""
+    return f"[判断] {decision['id']}（{kind}{decision_memory.STATUS_LABELS[decision['status']]}）{decision['statement']}"
+
+
+def _origin_lines(decision, state):
+    """目的の区分・方針の性質と、登録のしかた（MVP23）。どれも記録に無い判断（これまでの登録）では、何も出さない。"""
+    lines, purpose, candidate = [], decision["purpose"], decision["candidate"]
+    if purpose:
+        about = f"。関係する目的 {', '.join(purpose['related'])}" if purpose["related"] else ""
+        when = f"。時期の表現「{purpose['about_time']}」" if purpose.get("about_time") else ""
+        lines.append(f"[判断]   目的の区分: {decision_memory.PURPOSE_ROLES[purpose['role']]}{about}{when}")
+    if decision["nature"]:
+        lines.append(f"[判断]   方針の性質: {decision_memory.NATURES[decision['nature']]}")
+    if decision["approved_by"]:
+        change = state["changes"][decision["approved_by"]]
+        lines.append(f"[判断]   承認: {change['timestamp']} に、見せた文面へ「{change['approval_input']}」と入力（{decision['approved_by']}）")
+    if candidate:
+        lines.append(f"[判断]   会話の候補: {candidate['id']}（セッション {candidate['session_id']} 発言 {candidate['utterance_id']}）")
+        lines.append(f"[判断]   AI の元の文: {candidate['statement']}" + ("（直して承認）" if candidate["statement"] != decision["statement"] else ""))
+        lines += [f"[判断]   利用者が指した AI の案: {q['quote']}" for q in candidate["ai"]]
     return lines
 
 
@@ -954,8 +975,10 @@ def working_memory_scope_lines(session):
 
 REPAIR_COMMAND = "repair-mirrors"
 BIND_COMMAND = "bind-mirrors"
-USAGE = (f"使い方: ai-context-memory [{REPAIR_COMMAND} | {BIND_COMMAND}] [--apply --plan <計画の指紋>]\n"
+REVIEW_COMMAND = "review"  # MVP23: 会話の候補を人が確かめる、確認専用の起動
+USAGE = (f"使い方: ai-context-memory [{REVIEW_COMMAND} | {REPAIR_COMMAND} | {BIND_COMMAND}] [--apply --plan <計画の指紋>]\n"
          "  引数なし: 対話を始める\n"
+         f"  {REVIEW_COMMAND}: 会話から読み取った判断・目的の候補を確かめ、承認したものだけを登録する（AI は呼ばない。引数なし）\n"
          f"  {REPAIR_COMMAND}: 写しの欠落を、一次記憶のイベントから修復する計画を表示する（何も書かない）\n"
          f"  {BIND_COMMAND}: 保存先の構成を変えた後の、写し先の対応付けの計画を表示する（何も書かない）\n"
          "  --apply --plan <計画の指紋>: 表示した計画を実行する（計画が変わっていれば、実行しない）")
@@ -1122,6 +1145,10 @@ def parse_arguments(argv):
     argv = list(argv)
     if not argv:
         return None
+    if argv[0] == REVIEW_COMMAND:
+        if argv[1:]:
+            raise ValueError(f"知らない引数です: {argv[1]}")
+        return {"command": REVIEW_COMMAND, "apply": True, "plan": None}  # 計画の表示ではなく、書き込みのある起動
     if argv[0] not in (REPAIR_COMMAND, BIND_COMMAND):
         raise ValueError(f"知らないコマンドです: {argv[0]}")
     command = {"command": argv[0], "apply": False, "plan": None}
@@ -1203,7 +1230,17 @@ def main(argv=None):
     except sources.MemberIdError as e:
         print(f"[エラー] {e}")
         return 1
-    llm = ClaudeCLI()
+    llm, desk = ClaudeCLI(), None
+    if command is not None and command["command"] == REVIEW_COMMAND:
+        from . import approval_cli
+
+        try:
+            desk = approval_cli.open_desk(os.environ.get("ACM_CANDIDATES_DIR"), os.environ.get("ACM_DEVLOG_DIR"),
+                                          os.environ.get("ACM_DECISIONS_FILE") and decision_path, project, terminal=sys.stdin.isatty())
+        except approval_cli.ReviewError as e:
+            print(f"[エラー] {e}")
+            return 1
+        llm = approval_cli.NoAI()  # この起動では、AI を呼ばない
     # AI呼び出しごとの記録の保存先（プロンプトや応答の本文は記録しない）
     llm.call_log_path = Path(os.environ.get("ACM_AI_CALL_LOG_FILE") or DEFAULT_AI_CALL_LOG_FILE)
     # プロジェクトの記録が無い従来の記憶（MVP18 までの記憶）を、プロジェクトを指定したセッションでも検索するか（利用者の明示）
@@ -1233,7 +1270,7 @@ def main(argv=None):
         return _main_session(
             llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
             memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
-            project, include_unknown, member_id, events_dir, command,
+            project, include_unknown, member_id, events_dir, command, desk,
         )
     finally:
         writer_lock.release()
@@ -1242,7 +1279,7 @@ def main(argv=None):
 def _main_session(
     llm, history_path, memory_path, working_memory_path, working_memory_history_path, memory_state_path,
     memory_history_path, memory_pending_path, memory_confirmations_path, memory_reverts_path, decision_path,
-    project, include_unknown, member_id=None, events_dir=None, command=None,
+    project, include_unknown, member_id=None, events_dir=None, command=None, desk=None,
 ):
     """main の続き。書き込みのロックを持った状態で、記憶を読み込んで対話を始める。"""
     try:
@@ -1288,6 +1325,11 @@ def _main_session(
             print(line)
     for message in session.startup_messages:
         print(f"[復旧] {message}")
+    if desk is not None:
+        from . import approval_cli
+
+        print(f"判断の記憶のプロジェクト: {project}")
+        return approval_cli.run_review(session, desk)
     if command is not None:
         runner = run_repair if command["command"] == REPAIR_COMMAND else run_bind
         return runner(session, command["apply"], plan_id=command["plan"])

@@ -188,11 +188,14 @@ class DecisionResult:
     """判断の確認・取り消しで、y/N の入力を1つ受け取った結果。status は ConfirmationResult と同じ値を使う。"""
 
     status: str  # applied / declined / rejected / failed
-    kind: str  # confirm / revert / reject（確認待ちの判断の却下）/ dismiss（長期状態の保留の却下）
-    target_id: str  # 確認待ちの ID（dp…）、取り消す登録・変更の ID（dc…）、却下する保留の ID（p…）
+    # confirm / revert / reject（確認待ちの判断の却下）/ dismiss（長期状態の保留の却下）。
+    # MVP23: approve（会話の候補の承認）/ disapprove（候補を「承認しない」）/ restore（その取り消し）/ purpose（当初の目的の登録）
+    kind: str
+    target_id: str  # 確認待ちの ID（dp…）、取り消す登録・変更の ID（dc…）、却下する保留の ID（p…）、候補の ID、確認の記録の ID（rv…）
     reason: str = None  # 実行しなかった理由
-    event: dict = None  # 追記したイベント
+    event: dict = None  # 追記したイベント。disapprove・restore では、置いた確認の記録
     warnings: list = field(default_factory=list)
+    events: list = field(default_factory=list)  # approve・purpose で、判断のログに書いたイベントの全部
 
 
 # 保留の確認の1ステップの結果（ConfirmationResult.status）
@@ -219,7 +222,9 @@ class ConfirmationResult:
     warnings: list = field(default_factory=list)
 
 
-DECISION_KIND_LABELS = {"confirm": "判断の確認", "revert": "判断の取り消し", "reject": "判断の却下", "dismiss": "保留の却下"}
+DECISION_KIND_LABELS = {"confirm": "判断の確認", "revert": "判断の取り消し", "reject": "判断の却下", "dismiss": "保留の却下",
+                        "approve": "候補の承認", "disapprove": "「承認しない」の記録", "restore": "「承認しない」の取り消し", "purpose": "当初の目的の登録"}
+REVIEW_KINDS = ("approve", "disapprove", "restore", "purpose")  # 会話の候補を人が確かめる操作（approval.py）。desk のあるセッションだけ
 # 旧版のコードで読めなくなる変更は、適用する前に示す（その記憶ストアで最初の却下のときだけ）
 REJECT_COMPAT_NOTICE = (
     "［互換性］この却下を記録すると、MVP21 以前のコードでは、この判断の記録を読めなくなります"
@@ -415,6 +420,8 @@ class ChatSession:
         # 取り消しの途中の状態も、確認と同じくプロセス内だけに持つ
         self.prepared_revert = None  # 変更内容を決めて prepared を書き、出力の成功を待っている
         self.awaiting_revert = None  # 変更内容の出力処理が正常に終わり、y/N を待っている
+        # MVP23: 会話の候補を人が確かめる操作の窓口（approval.Desk）。確認専用の起動だけが渡す。無ければ、候補の承認はできない
+        self.desk = None
         # 反映の途中で失敗して復旧できなかったときの理由。設定されている間は長期状態を書き換えない
         self.write_blocked = None
         self.turn = 0  # 入力のターンの番号（AI呼び出しの記録に付ける）
@@ -3403,6 +3410,61 @@ class ChatSession:
         }
         return {"lines": lines, "prompt": prompt}
 
+    def start_review(self, request):
+        """会話の候補の承認・「承認しない」・その取り消し・当初の目的の登録（approval.Request）を始める。表示する文面を返す。
+
+        AI は呼ばない。ここでは何も書かない。始められなければ DecisionError。
+        """
+        self.prepared_decision = None
+        if self.desk is None:
+            raise DecisionError("会話の候補の確認は、確認専用の起動（ai-context-memory review）で行ってください")
+        problem = self._decision_write_problem()
+        if problem:
+            raise DecisionError(problem)
+        prepared = self.desk.prepare(request)
+        self.prepared_decision = {"kind": prepared.kind, "target_id": prepared.name, "presented": prepared.presented,
+                                  "event_count": prepared.transactions, "request": request, "prepared": prepared}
+        return {"lines": prepared.lines, "prompt": prepared.prompt}
+
+    def _approve_review(self, waiting, user_text):
+        """候補の承認などの y を受け取った後の実行。保存先から読み直して、見せたときと同じ内容のときだけ書く。"""
+        kind, target_id, given = waiting["kind"], waiting["target_id"], user_text.strip()
+
+        def stopped(status, reason):
+            return DecisionResult(status, kind, target_id, reason=reason)
+
+        problem = self._decision_write_problem()
+        if problem:
+            return stopped(CONFIRMATION_FAILED, problem)
+        state = self._decision_state()
+        if state is None:
+            return stopped(CONFIRMATION_FAILED, f"判断の記憶を読み込めません: {self.decision_problem}")
+        try:
+            again = self.desk.prepare(waiting["request"])
+        except DecisionError as e:
+            return stopped(CONFIRMATION_REJECTED, f"表示した後に、候補か判断の記憶が変わっています: {e}")
+        if again != waiting["prepared"] or state["event_count"] != waiting["event_count"]:
+            return stopped(CONFIRMATION_REJECTED, "表示した後に、候補か判断の記憶が変わっています。もう一度、内容を確かめてください")
+        if not again.drafts:  # 「承認しない」と、その取り消し。候補の保存先に記録し、判断の記憶には書かない
+            try:
+                record = self.desk.record(again, given)
+            except DecisionError as e:
+                return stopped(CONFIRMATION_FAILED, str(e))
+            return DecisionResult(CONFIRMATION_APPLIED, kind, target_id, event=record)
+        events = again.events(given, timestamp_now())
+        try:
+            if self.event_log is not None:
+                decision_memory.annotate_shared_ids(events, state, self.current_event_id)
+            # 追記する前に、適用できることを確かめる
+            decision_memory.replay([*decision_memory.load_events(self.decision_path), *events])
+        except DecisionError as e:
+            return stopped(CONFIRMATION_REJECTED, str(e))
+        try:
+            self._append_decisions(events)
+        except DecisionError as e:  # 一次記憶には記録できていれば、そのことも伝える（次の起動時に、登録が補われる）
+            return stopped(CONFIRMATION_FAILED, self.decision_write_blocked or str(e))
+        return DecisionResult(CONFIRMATION_APPLIED, kind, target_id, event=events[0], events=events)
+
     def start_decision_rejection(self, proposal_id):
         """確認待ち（dp…）の却下を始める（MVP22）。表示する文面を返す。AI は呼ばない。利用者の y だけで実行する。"""
         return self._prepare_decision("reject", proposal_id)
@@ -3543,6 +3605,8 @@ class ChatSession:
             return DecisionResult(CONFIRMATION_DECLINED, kind, target_id)
         if kind == "dismiss":
             return self._approve_dismissal(waiting, user_text)
+        if kind in REVIEW_KINDS:
+            return self._approve_review(waiting, user_text)
         problem = self._decision_write_problem()
         if problem:
             return DecisionResult(CONFIRMATION_FAILED, kind, target_id, reason=problem)

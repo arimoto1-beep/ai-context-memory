@@ -34,6 +34,8 @@ STORAGE_ENV = (
     "ACM_DECISIONS_FILE",
     "ACM_AI_CALL_LOG_FILE",
     "ACM_EVENTS_DIR",
+    "ACM_CANDIDATES_DIR",
+    "ACM_DEVLOG_DIR",
 )
 
 _PROTECTED = os.path.normcase(str(REPO_DATA))

@@ -274,7 +274,7 @@ def test_every_storage_setting_of_main_is_redirected_by_the_test_safety_net():
     from conftest import STORAGE_ENV
 
     names = set(re.findall(r'os\.environ\.get\("(ACM_[A-Z_]+_(?:FILE|DIR))"\)', inspect.getsource(cli.main)))
-    assert len(names) == 12
+    assert len(names) == 14
     assert names == set(STORAGE_ENV)
 
 

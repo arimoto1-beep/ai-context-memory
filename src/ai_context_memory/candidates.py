@@ -8,8 +8,10 @@
 
 方式（docs/candidates.md）:
 
-- **候補は、承認済みの記憶ではない**。記憶ストアの外に置き、すべて「人の確認を受けていない」ものとして示す。承認の項目も操作も無い
-- **変えない記録は、AI の呼び出し1回分（calls/<ID>.json）だけ**。できごと・状態・処理の進み具合は、そこから毎回計算する
+- **候補は、承認済みの記憶ではない**。記憶ストアの外に置き、人が確かめるまで、すべて「未確認」として示す。このコマンドに、承認の操作は無い
+- **変えない記録は、AI の呼び出し1回分（calls/<ID>.json）と、「承認しない」の記録（reviews/<ID>.json）だけ**。できごと・状態・処理の進み具合は、
+  そこから毎回計算する
+- **承認の正本は、判断のログだけ**。候補の側には、承認したことを書かない。どの候補が承認済みかは、判断のログの出典（candidate）から毎回求める
 - **AI の仕事は2つだけ**。会話を読んでできごとを書き出すこと（抽出）と、同じ件を結ぶこと（つなぎ）。引用の照合・順序・日時・
   状態の計算・保存・再開は Python が行う
 - **会話の中でどうなったか（検討の状態）と、人が確かめたか（承認の状態）は別のもの**。ここで計算するのは前者だけ
@@ -23,6 +25,7 @@
 
     <store>/candidates.config.json   処理ごとの設定（利用者が書く）
     <store>/calls/<呼び出しの ID>.json   AI の呼び出し1回分。置いた後は書き換えない
+    <store>/reviews/<番号>.json      人が「承認しない」とした記録と、その取り消し。置いた後は書き換えない（書くのは、確認専用の起動だけ）
     <store>/tmp/                     書きかけの一時ファイル（異常終了で残ることがある）
     <store>/run.lock                 実行を1つに限るロック
 """
@@ -51,7 +54,9 @@ from .structured_memory import StructuredMemoryError, _recover_json
 FORMAT = 1
 KIND_CALL = "candidate_call"
 CONFIG_FILE = "candidates.config.json"
+KIND_REVIEW = "candidate_review"
 CALLS_DIR = "calls"
+REVIEWS_DIR = "reviews"
 TMP_DIR = "tmp"
 LOCK_FILE = "run.lock"
 
@@ -77,6 +82,14 @@ LEDGER, READING = "ledger", "reading"
 ORIGIN_LABELS = {LEDGER: "登録済みの判断（判断のログ）", READING: "AI の読み取り"}
 UNREVIEWED = "未確認"
 
+# 人が確かめた結果（verdicts）。承認は判断のログだけから、「承認しない」は確認の記録（reviews/）だけから、毎回求める。
+# 会話での「却下」「取り消し」（AI の読み取り）とも、判断のログの「却下」（確認待ちの変更の却下）とも、別のもの
+APPROVED, WAITING, DISAPPROVED = "approved", "waiting", "disapproved"
+VERDICT_LABELS = {APPROVED: "承認済み", WAITING: "確定を取り消し、確認待ち", DISAPPROVED: "承認しなかった"}
+SETTLED = (APPROVED, DISAPPROVED)  # 人の確認が済んだもの。必ず見るものから外す
+DISAPPROVE, RESTORE = "disapprove", "restore"  # 確認の記録の種類：承認しない、その取り消し
+REVIEW_ID = re.compile(r"rv\d{4,}")
+
 # 検討の状態。会話の中での「却下」は declined とし、判断のログの rejected（確認待ちの変更を人が却下した）と分ける。
 # proposed は、登録済みの判断についての「変更」「取り消し」と読まれたもの（登録済みの判断は変わっていない）
 OPEN, DEFERRED, DECIDED, CHANGED = "open", "deferred", "decided", "changed"
@@ -90,15 +103,17 @@ ACTIVE = LIVE + (DECIDED,)  # まだ終わっていない
 # 受けている先の状態がこのどれかなら、その項目に入る（独立した項目にはならない）。STILL は、入っても状態を変えないもの
 ACTS = {"defer": LIVE, "decline": LIVE, "withdraw": ACTIVE, "affirm": ACTIVE, "unclear": ACTIVE}
 STILL = ("affirm", "unclear")
-INSIDE = ("same", *ACTS)  # 項目に入った発言の、入り方
+INSIDE = ("same", "approved", *ACTS)  # 項目に入った発言の、入り方。approved は、登録済みの判断の元になった、人が承認した候補
 ENDING = ("change", "withdraw", "decline")  # 決まっていることを、変える・やめる・採らないという発言
+AGAIN = ("decide", "change", "affirm")  # 「承認しない」とした候補が、まだ生きているかもしれないという発言
 
 # 確認の段。人がどれから確かめるかの案で、検討の状態・性質・承認の状態のどれでもない
 STAGES = {1: "①必ず見るもの（登録済みの判断の変更・取り消し・却下の候補と、全体の目的）", 2: "②続く方針の決定", 3: "③続く方針かを決められない決定",
           4: "④そのほか（見たいときだけ見る）"}
 # 必ず見る理由（must_see）。{} には、起きたことの種類が入る
 MUST_LABELS = {"registered": "登録済みの判断への「{}」と読まれた", "purpose": "プロジェクト全体の目的の「{}」と読まれた",
-               "misdirected": "「宛先違い」とされ、対象外になっている。宛先違いが誤りなら、この「{}」を取りこぼす"}
+               "misdirected": "「宛先違い」とされ、対象外になっている。宛先違いが誤りなら、この「{}」を取りこぼす",
+               "again": "「承認しない」とした候補についての、その後の「{}」と読まれた"}
 
 DECISION_RELATIONS = ("same", "related")
 PURPOSE_RELATIONS = {"same": "言い直し", "adds": "追加", "emphasis": "重点の変更", "replaces": "置き換え", "unsure": "分からない"}
@@ -142,6 +157,7 @@ DROP_LABELS = {
 # 記録して次へ進む失敗。これ以外（ログインしていない・利用枠の上限・CLI が無いなど）は、記録せずに止める
 RECORDED_ERRORS = ("timeout", "no_text")
 NOT_REVIEWED = "この読み取りは、人の確認を受けていません。方針として使わないでください"
+APPROVED_NOTICE = "これは、AI の元の読み取りです。人が承認した内容は、登録済みの判断のほうを見てください"
 NO_INITIAL_PURPOSE = "当初の目的：未登録（会話からは決められません。ログで最初に見つかった目的を、代わりに使わないでください）"
 
 EXTRACT_INSTRUCTION = """\
@@ -403,14 +419,16 @@ class End:
 class Ledger:
     ENDS = {dm.STATUS_ENDED: WITHDRAWN, dm.STATUS_SUPERSEDED: CHANGED, dm.STATUS_CORRECTED: CHANGED, dm.STATUS_REJECTED: DECLINED}
 
-    def __init__(self, path, project):
+    def __init__(self, path, project, missing_ok=False):
+        """missing_ok: ファイルが無ければ、まだ何も登録していないログとして扱う（保存先を確かめた、確認専用の起動だけが使う）。"""
         self.project = project
         try:
-            raw = Path(path).read_bytes()
+            raw = b"" if missing_ok and not os.path.lexists(path) else Path(path).read_bytes()
         except OSError as e:
             raise CandidateError(f"判断のログを読めません（登録済みの判断が無いという意味ではありません）: {path} ({e})") from e
         try:
-            self.events = dm.parse_log(raw, path)["events"]
+            log = dm.parse_log(raw, path)
+            self.events, self.transactions = log["events"], log["transactions"]
             dm.replay(self.events)
         except dm.DecisionError as e:
             raise CandidateError(str(e)) from e
@@ -419,6 +437,25 @@ class Ledger:
         """その日時までに登録された、このプロジェクトの判断と目的（登録そのものを取り消したものを除く）。"""
         state = dm.replay(dm.events_until(self.events, moment))
         return [d for d in dm.project_decisions(state, self.project) if d["status"] != dm.STATUS_REVERTED]
+
+    def approvals(self, moment=None):
+        """会話の候補を、人が承認した登録と終了 [{"candidate": 出典, "status", "decision", "operation", "proposal", "at"}]。
+
+        登録を取り消したものと、確定を取り消した後に却下したものは除く（承認する前と同じ扱いに戻る）。終了では、decision は終了した判断。
+        """
+        state, found = dm.replay(dm.events_until(self.events, moment)), []
+        waiting = {p["new_decision_id"]: p["proposal_id"] for p in dm.open_proposals(state, self.project)}
+        for d in dm.project_decisions(state, self.project):
+            if d["candidate"] and d["status"] not in (dm.STATUS_REVERTED, dm.STATUS_REJECTED):
+                open_ = d["status"] == dm.STATUS_PENDING
+                found.append({"candidate": d["candidate"], "status": WAITING if open_ else APPROVED, "decision": d["id"], "operation": None,
+                              "proposal": waiting.get(d["id"]) if open_ else None, "at": d["recorded_at"]})
+        for p in state["proposals"].values():  # 新しい判断の無い終了では、出典は確認待ちの行にある
+            if p.get("candidate") and p.get("project") == self.project and p["status"] != dm.PROPOSAL_REJECTED:
+                open_ = p["status"] == dm.PROPOSAL_OPEN
+                found.append({"candidate": p["candidate"], "status": WAITING if open_ else APPROVED, "decision": p["target_decision_id"],
+                              "operation": p["operation"], "proposal": p["proposal_id"] if open_ else None, "at": p["timestamp"]})
+        return found
 
     def timeline(self, moment=None):
         """登録済みの判断と目的を、できごとと同じ形にする。(できごとのリスト, 終了のリスト)。台帳の目的は、どれもプロジェクト全体のもの。"""
@@ -820,6 +857,7 @@ class State:
     inside: dict = field(default_factory=dict)  # ほかの項目に入った発言 → {項目の ID: つなぎによるか}
     near: dict = field(default_factory=dict)  # 直接に関係するとされた発言
     must: dict = field(default_factory=dict)  # 必ず見る読み取り（must_see）
+    reviewed: dict = field(default_factory=dict)  # 人が確かめた結果（Candidates.verdicts）
 
     def places(self, key):
         """その発言がある項目 {ID: つなぎによるか}。"""
@@ -852,9 +890,11 @@ def _mark_for(kind, state, registered, sure, settles, replaces):
     return "unsure_target" if state in ACTS.get(kind, ()) and state != START[kind] and kind not in STILL and not registered else None
 
 
-def compute(events, ends=(), as_of=None):
+def compute(events, ends=(), as_of=None, approved=None):
     """できごとを発言の順に適用して、いまの状態を求める。渡す順には左右されない。
 
+    - 人が承認した候補（approved: {候補の ID: 登録済みの判断の ID}）は、AI が何と読んでいても、その判断の下に入れる。その候補と
+      「同じ内容」とされた発言や、それを受けた発言も、その判断についてのものとして扱う
     - 登録済みの判断の状態は、判断のログだけで決まる。会話の「変更」「取り消し」は、変更の候補の項目にする
     - 会話の決定を終わらせるのは「取り消し」だけ。「変更」（目的では、つなぎの「置き換え」も）は、別の件を結び間違えたものかもしれないので、
       前の決定を残し、前と後の両方に印を付けて並べる。前の決定が終わったかは、人が確かめる
@@ -866,9 +906,10 @@ def compute(events, ends=(), as_of=None):
     """
     events = sorted((e for e in events if as_of is None or e.at <= as_of), key=lambda e: e.order)
     result, by_id = State(), {}
-    topics = result.topics
+    topics, registered = result.topics, {e.id for e in events if e.registered}
+    approved = {k: known for k, known in (approved or {}).items() if known in registered}
     for event in events:
-        if event.misdirected and (as_of is None or event.misdirected["at"] <= as_of):
+        if event.misdirected and (as_of is None or event.misdirected["at"] <= as_of) and event.id not in approved:
             topics[event.id] = Topic(event.id, MISDIRECTED)  # ほかの項目とは、関係させない
         else:
             by_id[event.id] = event
@@ -876,7 +917,7 @@ def compute(events, ends=(), as_of=None):
                 topics[event.id] = Topic(event.id, START[event.event])  # いつも独立した項目にする
     same = {k: [(ref, linked) for ref, linked in e.same if ref in by_id] for k, e in by_id.items()}
     for event in by_id.values():
-        for ref in {k for k, _ in (*event.follows, *event.same, *event.relations)} & by_id.keys():
+        for ref in {approved.get(event.id), *(k for k, _ in (*event.follows, *event.same, *event.relations))} & by_id.keys():
             result.near.setdefault(event.id, set()).add(ref)
             result.near.setdefault(ref, set()).add(event.id)
         for ref, linked in event.same if event.registered else ():
@@ -903,7 +944,7 @@ def compute(events, ends=(), as_of=None):
                 places = {k: via for k, via in result.places(ref).items() if by_id[k].kind == event.kind}  # 判断と目的の間は、経緯だけに残す
                 sure = 0 if earlier.utterance == event.utterance else 1 if len(places) > 1 else 2
                 for key, via in places.items():
-                    itself = key == ref or any(n["type"] == "same" and n["event"] == ref for n in topics[key].notes)
+                    itself = key == ref or approved.get(ref) == key or any(n["type"] == "same" and n["event"] == ref for n in topics[key].notes)
                     before = about.get(key, (True, 0))
                     about[key] = (before[0] and (linked or via), max(before[1], sure if itself else 0))
         for ref, linked in same[event.id] if event.marked and not event.registered else ():
@@ -911,7 +952,7 @@ def compute(events, ends=(), as_of=None):
             for key, via in result.places(ref).items() if other.utterance != event.utterance else ():
                 # 間に別の発言を挟むつながりは、同じとはみなさない。挟んだものが、どちらかと同じ文の再送なら別
                 resent = other.text_key and other.text_key in (event.text_key, by_id[key].text_key)
-                if (key == ref or resent) and by_id[key].marked:
+                if (key == ref or approved.get(ref) == key or resent) and by_id[key].marked:
                     alike[key] = alike.get(key, True) and (linked or via)
         return about, alike
 
@@ -931,6 +972,8 @@ def compute(events, ends=(), as_of=None):
         # 会話の項目には、状態が同じときだけまとめる。検討中・保留のまま、という維持の発言は、状態を変えずに入れる
         own.update({k: linked for k, linked in alike.items() if not by_id[k].registered
                     and (topics[k].state == start or (kind == "affirm" and topics[k].state in LIVE))})
+        if event.id in approved:  # 人が承認した候補は、その判断の下だけに入れる（AI の「同じ内容」では、ほかにまとめない）
+            own = {approved[event.id]: False}
         # もう保留の項目には、保留は「同じ内容」とされたときだけ入れる（状態は変わらず、残るのは、関係があるというだけのまとめになる）
         again = {k for ref, _ in same[event.id] for k in result.places(ref)}
         acts = {k: linked for k, (linked, sure) in about.items() if k not in own and topics[k].state in ACTS.get(kind, ())
@@ -942,7 +985,7 @@ def compute(events, ends=(), as_of=None):
             held = kind == "affirm" and any(topics[k].state in LIVE for ref, _ in (*event.follows, *event.same) for k in result.places(ref))
             topics[event.id] = Topic(event.id, UNCLEAR if held else start)
         for key, linked in own.items():
-            note(key, "same", event.id, linked)
+            note(key, "approved" if event.id in approved else "same", event.id, linked)
         for key, linked in acts.items():
             note(key, kind, event.id, linked)
             if kind not in STILL:
@@ -1000,7 +1043,7 @@ def compute(events, ends=(), as_of=None):
                 note(key, "related", ref, all(linked for k, linked in (*by_id[ref].follows, *by_id[ref].same) if k == key))
     wrong = {k for k, t in topics.items() if t.state == MISDIRECTED}
     # 「宛先違い」という読み取りも間違いかもしれないので、それが無かったものとして計算した状態で決める
-    result.must = must_see(events, compute([replace(e, misdirected=None) for e in events], ends) if wrong else result, wrong)
+    result.must = must_see(events, compute([replace(e, misdirected=None) for e in events], ends, approved=approved) if wrong else result, wrong)
     return result
 
 
@@ -1027,7 +1070,8 @@ def must_see(events, state, wrong):
 
     - 登録済みの判断への「変更」「取り消し」「却下」。「同じ内容」とされていても、ほかの発言を通していても、どの判断のことか決められなくても。
       「変更」は、その判断に関係する会話の項目を受けたものも含める
-    - プロジェクト全体の目的について、決めた・変えた・続ける・やめる・採らないと述べたこと（範囲の読み取りが無いものも含める）
+    - プロジェクト全体の目的について、決めた・変えた・続ける・やめる・採らないと述べたこと（範囲の読み取りが無いものも含める）。
+      登録済みの目的を、そのまま続けるというだけのものは除く（_only_keeps）
     - 「宛先違い」とされた発言の、上の2つと、続く方針の決定
 
     登録済みの判断との単なる食い違い（topic_json の related_registered）と、どの判断にも結ばれなかった「変更」などは入れない。どちらも review に並べる。
@@ -1038,13 +1082,37 @@ def must_see(events, state, wrong):
             continue
         about = touches(event, by_id, state, STATE_LABELS if event.event == "change" else ()) if event.event in ENDING else ()
         why = ["registered"] * bool(about)
-        why += ["purpose"] * (event.kind == PURPOSE and event.level != "task" and event.event not in ("raise", "defer", "unclear"))
+        why += ["purpose"] * (event.kind == PURPOSE and event.level != "task" and event.event not in ("raise", "defer", "unclear")
+                              and not _only_keeps(event, by_id, state))
         if event.id in wrong:
             settled = event.kind == DECISION and START[event.event] == DECIDED and _nature_stage([event]) != 4
             why = ["misdirected", *why] if why or settled else []
         if why:
             found[event.id] = {"why": why, "registered": sorted(about, key=lambda k: by_id[k].order)}
     return found
+
+
+def settle(events, state, reviewed):
+    """人の確認が済んだものを、必ず見るものから外す。外したものは消さず、確かめた結果を付けて一覧に残す。
+
+    「承認しない」とした候補に、見せたときには無かった決定・変更・維持の発言が結ばれたら、その発言を必ず見るものに入れる。
+    """
+    state.reviewed, done = reviewed, {k for k, v in reviewed.items() if v["status"] in SETTLED}
+    state.must = {k: found for k, found in state.must.items() if k not in done}
+    for key, verdict in reviewed.items():
+        for later in sorted(state.near.get(key, ())) if verdict["status"] == DISAPPROVED else ():
+            event = events[later]
+            if not event.registered and later not in done and later not in verdict["around"] and event.event in AGAIN and event.order > events[key].order:
+                found = state.must.setdefault(later, {"why": [], "registered": []})
+                found["why"] = [w for w in found["why"] if w != "again"] + ["again"]
+                found["again"] = [*found.get("again", ()), key]
+
+
+def _only_keeps(event, events, state):
+    """登録済みの、有効な目的をそのまま続けるというだけの発言か。会話の項目や、終わった目的も受けていれば、偽（確かめる）。"""
+    about = [state.places(k) for k, _ in (*event.follows, *event.same)]
+    return event.event == "affirm" and bool(about) and not event.relations and all(places and all(
+        events[k].registered and events[k].kind == PURPOSE and state.topics[k].state in ACTIVE for k in places) for places in about)
 
 
 def _nature_stage(said):
@@ -1119,17 +1187,83 @@ def load_calls(store, project):
 def save_call(store, record):
     """1回分の記録を、一度に置く。途中で止まっても、書きかけが完了した記録として残ることはない。"""
     record["call_id"] = call_id(record)
+    _publish(store, CALLS_DIR, record["call_id"], record)
+    return Call(record)
+
+
+def _publish(store, folder, name, record):
+    """記録を、ハッシュを付けて置く。同じ名前の記録があれば、上書きせずに FileExistsError。"""
     record["record_sha256"] = _hash(record)
-    final = Path(store) / CALLS_DIR / f"{record['call_id']}.json"
-    temporary = Path(store) / TMP_DIR / f"{record['call_id']}.{os.getpid()}.{secrets.token_hex(4)}{intake.TMP_SUFFIX}"
-    for folder in (temporary.parent, final.parent):
-        folder.mkdir(exist_ok=True)
+    final = Path(store) / folder / f"{name}.json"
+    temporary = Path(store) / TMP_DIR / f"{name}.{os.getpid()}.{secrets.token_hex(4)}{intake.TMP_SUFFIX}"
+    for place in (temporary.parent, final.parent):
+        place.mkdir(exist_ok=True)
     with open(temporary, "xb") as f:
         f.write((json.dumps(record, ensure_ascii=False, indent=1) + "\n").encode("utf-8", "backslashreplace"))
         f.flush()
         os.fsync(f.fileno())
     intake._publish_exclusive(temporary, final)
-    return Call(record)
+
+
+# --- 確認の記録（人が「承認しない」としたことと、その取り消し。変えない） ---
+
+
+def _review_problem(record, name):
+    if not isinstance(record, dict) or record.get("format") != FORMAT or record.get("kind") != KIND_REVIEW:
+        return "形式が違います"
+    if record.get("record_sha256") != _hash({k: v for k, v in record.items() if k != "record_sha256"}):
+        return "内容が、記録したときのハッシュと一致しません"
+    if not REVIEW_ID.fullmatch(str(record.get("review_id"))) or f"{record['review_id']}.json" != name:
+        return "ファイル名と、確認の記録の ID が違います"
+    if not isinstance(record.get("project"), str) or sources.parse_time(record.get("at")) is None:
+        return "プロジェクトか日時の記録がありません"
+    listed = record.get("candidates")
+    if record.get("action") not in (DISAPPROVE, RESTORE) or not listed or any(not {"id", "content_sha256", "around"} <= c.keys() for c in listed):
+        return "知らない種類の記録か、候補の記録がありません"
+    return None
+
+
+def load_reviews(store, project=None):
+    """確認の記録。(番号の順の記録, 読めない記録, 無い番号)。project があれば、そのプロジェクトのものだけを返す。
+
+    番号は、保存先の全体で通し番号なので、飛びがあれば、記録が失われている。
+    """
+    found, broken, numbers = [], [], set()
+    folder = Path(store) / REVIEWS_DIR
+    for path in sorted(folder.iterdir()) if folder.is_dir() else ():
+        try:
+            record = json.loads(path.read_bytes().decode("utf-8"))
+            problem = _review_problem(record, path.name)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+            record, problem = None, f"読めません（{type(e).__name__}）"
+        if REVIEW_ID.fullmatch(path.stem):
+            numbers.add(int(path.stem[2:]))
+        if problem:
+            broken.append({"path": f"{REVIEWS_DIR}/{path.name}", "detail": problem})
+        else:
+            found.append(record)
+    found.sort(key=lambda r: int(r["review_id"][2:]))
+    missing = [_review_name(n) for n in range(1, max(numbers, default=0)) if n not in numbers]
+    return [r for r in found if project is None or r["project"] == project], broken, missing
+
+
+def _review_name(number):
+    return f"rv{number:04d}"
+
+
+def save_review(store, project, action, listed, **fields):
+    """確認の記録を1つ、一度に置いて返す。読めない記録が残っている間は書かない（どれが「承認しない」のままかを決められない）。"""
+    store = Path(store)
+    with FileLock(store / LOCK_FILE):  # 候補の作成（run）とも、ほかの確認とも、同時に書かない
+        found, broken, _ = load_reviews(store)
+        if broken:
+            raise CandidateError("確認の記録に、読めないものがあるため、書きません。acm-candidates verify で確かめてください: "
+                                 + "、".join(b["path"] for b in broken[:3]))
+        name = _review_name(int(found[-1]["review_id"][2:]) + 1 if found else 1)
+        record = {"format": FORMAT, "kind": KIND_REVIEW, "review_id": name, "project": project, "action": action, "candidates": list(listed),
+                  **fields, "at": intake.now_iso()}
+        _publish(store, REVIEWS_DIR, name, record)
+    return record
 
 
 def current_generation(calls, keep=None):
@@ -1167,7 +1301,7 @@ def _failed(calls, generation, done):
 class Candidates:
     """1つのプロジェクトの候補の全体。保存した呼び出しの記録と、会話・判断のログから、毎回計算する。"""
 
-    def __init__(self, store, devlog_store, decisions_path, project):
+    def __init__(self, store, devlog_store, decisions_path, project, missing_ok=False):
         self.store, self.project = Path(store), project
         self.sessions, self.importing = load_sessions(devlog_store, project)
         self.rows = {(s.id, r.id): r for s in self.sessions for r in (*s.rows, *s.passed)}
@@ -1175,8 +1309,9 @@ class Candidates:
         for row in self.rows.values():
             if row.user and row.key:
                 self.places.setdefault(row.key, []).append((row.session_id, row.id))
-        self.ledger = Ledger(decisions_path, project)
+        self.ledger = Ledger(decisions_path, project, missing_ok)
         self.calls, self.broken = load_calls(store, project)
+        self.reviews, self.broken_reviews, self.missing_reviews = load_reviews(store, project)
         self._cache = {}
         self.refresh()
 
@@ -1276,7 +1411,77 @@ class Candidates:
         registered, ends = self.ledger.timeline(as_of)
         found = self.events.values() if events is None else events
         joined = connect([*registered, *found], self.edges if edges is None else edges)
-        return {e.id: e for e in joined}, compute(joined, ends, as_of)
+        by_id, reviewed = {e.id: e for e in joined}, self.verdicts(as_of)
+        reviewed = {k: v for k, v in reviewed.items() if k in by_id}
+        state = compute(joined, ends, as_of, {k: v["decision"] for k, v in reviewed.items() if v["status"] != DISAPPROVED})
+        settle(by_id, state, reviewed)
+        return by_id, state
+
+    # 人が確かめた結果
+
+    def verdicts(self, as_of=None):
+        """人が確かめた結果 {できごとの ID: {"status", …}}。無いものは「未確認」。判断のログに登録したものは、前の「承認しない」より優先する。"""
+        found = {c["id"]: {"status": DISAPPROVED, "review": record["review_id"], "at": record["at"], "memo": record.get("memo"), "around": c["around"]}
+                 for record, c in self._disapproved(as_of) if self._is_current(c)}
+        for approval in self.ledger.approvals(as_of):
+            key = self._reading_of(approval["candidate"])
+            if key:
+                found[key] = {k: v for k, v in approval.items() if k != "candidate"}
+        return found
+
+    def _disapproved(self, as_of=None):
+        """「承認しない」とされ、取り消されていない候補 [(記録, 候補)]。
+
+        読めない確認の記録があれば、それが取り消しだったかもしれないので、どれも使わない（隠すより、もう一度見せる）。
+        """
+        found = {}
+        for record in self.reviews if not self.broken_reviews else ():
+            if as_of is None or sources.parse_time(record["at"]) <= as_of:
+                for c in record["candidates"]:
+                    found.pop(c["id"], None)
+                    if record["action"] == DISAPPROVE:
+                        found[c["id"]] = (record, c)
+        return list(found.values())
+
+    def _is_current(self, source):
+        """確かめたときと同じ内容の読み取りが、いまもあるか。"""
+        event = self.events.get(source["id"])
+        return event is not None and content_sha256(event) == source["content_sha256"]
+
+    def _reading_of(self, source):
+        """承認した候補に当たる、いまの読み取りの ID。決まらなければ None で、その読み取りは「未確認」として、また示す。
+
+        読み直した後は、同じ所を根拠にした、同じ種類の、起きたことも同じ読み取りが、前と後で1つずつのときだけ、当たるとみなす。
+        起きたことの読み取りが変わったもの（決定 → 変更など）は、前に確かめた内容と違うかもしれないので、もう一度見せる。
+        """
+        if source["id"] in self.events:
+            return source["id"] if self._is_current(source) else None
+        old = {e.id: (e, r.call) for r in self.earlier for e in r.events}
+        was, call = old.get(source["id"], (None, None))
+        if was is None or content_sha256(was) != source["content_sha256"]:
+            return None
+        peers = [e for e, c in old.values() if c.generation == call.generation and e.session_id == was.session_id]
+        found = [e for e in self.events.values() if _same_place(was, e)]
+        if len(found) == 1 and found[0].event == was.event and sum(_same_place(e, found[0]) for e in peers) == 1:
+            return found[0].id
+        return None
+
+    def before(self, event):
+        """同じ発言について、人が前に確かめたこと。二重の登録や、読み直しで戻ってきた候補に気づくため。
+
+        registered: 同じ発言の、ほかの候補から承認した、登録済みの判断。reread は、同じ所の候補から承認したのに、読み直しなどで、その候補が
+        いまのどの読み取りに当たるかを決められないもの（これと同じ件かもしれない）。disapproved: 同じように、前に「承認しない」とした、同じ所の候補。
+        """
+        said, known, found = {q["utterance_id"] for q in event.evidence}, {d["id"]: d for d in self.ledger.at()}, {}
+        for approval in self.ledger.approvals():
+            source = approval["candidate"]
+            itself = (source["id"], source["content_sha256"]) == (event.id, content_sha256(event))
+            if not itself and source["session_id"] == event.session_id and said & {q["utterance_id"] for q in source["evidence"]}:
+                lost = source["kind"] == event.kind and _laps(source["evidence"], event.evidence) and self._reading_of(source) is None
+                found[approval["decision"]] = found.get(approval["decision"], False) or lost
+        return {"registered": [{**{k: known[d][k] for k in ("id", "kind", "status", "statement")}, "reread": lost} for d, lost in found.items()], "disapproved": [
+            {"review": record["review_id"], "at": record["at"], "statement": c["statement"]} for record, c in self._disapproved()
+            if not self._is_current(c) and (c["kind"], c["session_id"]) == (event.kind, event.session_id) and _laps(c["evidence"], event.evidence)]}
 
     # 未処理のもの
 
@@ -1398,7 +1603,7 @@ class Candidates:
             "questions": total["questions"], "redo_unfinished": redo,
             "redo_links_unfinished": any(c.generation > self.link_generation for c in self.links),
             "calls": {p: dict(Counter("ok" if c.ok else "failed" for c in self.calls if c.process == p)) for p in SETTINGS},
-            "broken_calls": self.broken, "unusable_calls": unusable, "models": {m: dict(v) for m, v in sorted(usage.items())},
+            "broken_calls": self.broken, "broken_reviews": self.broken_reviews, "missing_reviews": self.missing_reviews, "unusable_calls": unusable, "models": {m: dict(v) for m, v in sorted(usage.items())},
             "events": len(self.events), "unlinked": len(self.unlinked()),
             "failed_links": len(lost),
             "failed_calls": [{"call": c.id, "error_kind": c.record["error_kind"], "error": c.record["error"]} for c in failing],
@@ -1585,6 +1790,7 @@ NOTE_LABELS = {
     "declined_decision": "[印] この決定に関係する「採らない」という発言がある",
     "after_end": "[印] 終わった項目への発言がある",
     "unsure_target": "[印] 同じ件のことか決められず、状態を変えていない",
+    "approved": "人が承認した候補（この判断の元になった読み取り）",
     "same_apart": "[印] 「同じ内容」とされたが、まとめていない",
     # 目的どうしの関係（AI のつなぎによる）
     **{kind: f"前の目的との関係（{label}）" for kind, label in PURPOSE_RELATIONS.items() if kind not in ("same", "replaces")},
@@ -1601,13 +1807,23 @@ def _state_label(topic, events):
     return _registered_label(registered) if registered else STATE_LABELS[topic.state]
 
 
-def _standing(origin, label, notes):
+def _standing(origin, label, notes, verdict=None):
     """項目の状態の示し方。登録済みの判断か、確認を受けていない AI の読み取りか、もう変わっているかもしれないかが、いつも分かるようにする。"""
     if origin == LEDGER:
         return f"登録済み（{label}）"
     kinds = {n["type"] for n in notes}
-    return (f"{label}・{UNREVIEWED}" + "・関係する決定あり" * ("related_decision" in kinds)
+    return (f"{label}・{VERDICT_LABELS[verdict['status']] if verdict else UNREVIEWED}" + "・関係する決定あり" * ("related_decision" in kinds)
             + "・終わったかは要確認" * (label == STATE_LABELS[DECIDED] and bool(kinds & {"maybe_changed", "check_ended"})))
+
+
+def content_sha256(event):
+    """読み取りの内容のハッシュ。人が確かめたときと、いまの内容が同じかを確かめるため。
+
+    判断のログと確認の記録に残る値なので、計算のしかたを変えない。変えると、前に確かめた候補が、どれも「未確認」に戻る
+    （判断のログの登録は変わらず、二重に登録しないように、前の承認が注意に出る）。
+    """
+    places = [[(q["utterance_id"], q["start"], q["end"]) for q in part] for part in (event.evidence, event.ai)]
+    return _hash([event.kind, event.event, event.statement, event.nature, event.level, *places])
 
 
 def event_json(event):
@@ -1627,8 +1843,7 @@ def event_json(event):
             "call": event.call, "read_at": event.read_at, "follows": [{"id": k, "linked": linked} for k, linked in event.follows]}
     if event.misdirected:
         item["misdirected"] = quote(event.misdirected)
-    places = [[(q["utterance_id"], q["start"], q["end"]) for q in part] for part in (event.evidence, event.ai)]
-    item["content_sha256"] = _hash([*(item[k] for k in ("kind", "event", "statement", "nature", "level")), *places])
+    item["content_sha256"] = content_sha256(event)
     return item
 
 
@@ -1637,16 +1852,16 @@ def _note_json(note, topic, events, state):
     places = [state.topics[k] for k in state.places(note["event"]) if k != topic.id]
     if note["type"] in INSIDE:
         return {**note, "also": [t.id for t in places]}  # ほかの項目にも入っていれば、その ID
-    found = {**note, "items": [t.id for t in places],
-             "state": "、".join(dict.fromkeys(_standing(_origin(events[t.id]), _state_label(t, events), t.notes) for t in places))}
+    found = {**note, "items": [t.id for t in places], "state": "、".join(dict.fromkeys(
+        _standing(_origin(events[t.id]), _state_label(t, events), t.notes, state.reviewed.get(t.id)) for t in places))}
     if note["type"] in ("candidate", "open_item"):  # 変更の候補を保留にした、などの、その後の発言
         found["then"] = [dict(n) for t in places if not events[t.id].registered for n in t.notes
                          if n["type"] in ACTS and n["event"] != note["event"]]
     return found
 
 
-def _stage(topic, said, must):
-    """確認の段（STAGES）。登録済みの判断は None。said は、項目自身の発言と、まとめた発言（同じ内容・維持）。
+def _stage(topic, said, must, verdict=None):
+    """確認の段（STAGES）。登録済みの判断と、人が「承認しない」としたものは None。said は、項目自身の発言と、まとめた発言（同じ内容・維持）。
 
     必ず見る読み取り（must）が1つでも入っていれば①。項目自身の発言でなくても、項目に入っていれば見落とさないようにする。
     まとめた発言の性質は、項目の性質にはしない（別の件かもしれない）が、続く方針が④に隠れないように、段を決めるときには、同じように見る。
@@ -1656,11 +1871,13 @@ def _stage(topic, said, must):
         return None
     if must:
         return 1
+    if verdict:
+        return None
     return _nature_stage(said) if said[0].kind == DECISION and topic.first == DECIDED else 4
 
 
 def topic_json(topic, events, state):
-    """一覧の1項目。承認の状態は持たない（人の確認は D3）。
+    """一覧の1項目。reviewed は、項目の中の発言のうち、人が確かめたものの結果（会話での状態 state とは別のもの）。
 
     登録済みの判断では、文と状態は判断のログのもの。会話で述べたことは notes と natures に分け、判断そのものの性質や印にはしない。
     """
@@ -1672,6 +1889,7 @@ def topic_json(topic, events, state):
     # 性質は、項目自身の発言のものだけ。まとめた発言は、別の件かもしれない（人は確かめていない）ので、その性質は並べて示すだけにする
     natures = sorted((e for e in said if e.nature not in (None, UNKNOWN)), key=lambda e: e.order)
     must = {k: state.must[k] for k in topic.events if k in state.must}
+    reviewed = {k: state.reviewed[k] for k in topic.events if k in state.reviewed}
     # 登録済みの判断に関係する決定（その判断についての案などを受けたものも含める）。食い違うかもしれないが、AI も Python も、どちらが正しいかは決めない
     settled = not registered and head.kind == DECISION and topic.first == DECIDED
     related = {k for e in (head, *same) for k in touches(e, events, state, STATE_LABELS.keys() - {DECIDED})} if settled else ()
@@ -1683,15 +1901,16 @@ def topic_json(topic, events, state):
             "natures": [{"event": e.id, "nature": e.nature} for e in natures], "level": head.level,
             "marked": head.marked, "events": topic.events, "notes": [_note_json(n, topic, events, state) for n in topic.notes],
             "about": [k for k, _ in topic.about],
-            "flags": [] if registered else list(dict.fromkeys(f for e in (head, *same) for f in e.flags)), "stage": _stage(topic, said, must),
-            "must": must, "related_registered": sorted(related, key=lambda k: events[k].order)}
+            "flags": [] if registered else list(dict.fromkeys(f for e in (head, *same) for f in e.flags)),
+            "stage": _stage(topic, said, must, reviewed.get(head.id)), "must": must, "reviewed": reviewed,
+            "related_registered": sorted(related, key=lambda k: events[k].order)}
 
 
 def _attention(summary):
     """終了コード。1 = 失敗・不整合がある、2 = 一覧に出ていないものなど、確かめる点がある。"""
-    if any(summary[k] for k in ("broken_sessions", "broken_calls", "unusable_calls", "failed", "failed_links")):
+    if any(summary[k] for k in ("broken_sessions", "broken_calls", "broken_reviews", "unusable_calls", "failed", "failed_links")):
         return 1
-    keys = ("unread", "waiting_for_answer", "unlinked", "dropped", "untouched", "importing", "broken_links", "questions",
+    keys = ("missing_reviews", "unread", "waiting_for_answer", "unlinked", "dropped", "untouched", "importing", "broken_links", "questions",
             "redo_unfinished", "redo_links_unfinished", "refused_reports", "dropped_pairs")
     return 2 if not summary["utterances"] or any(summary[k] for k in keys) else 0
 
@@ -1711,10 +1930,13 @@ def _summary_lines(s):
              (s["failed_links"], "つなぎに失敗したできごと {} 件"), (s["dropped_pairs"], "使えなかったつなぎの組 {} 件"),
              (s["links_left_out"]["calls"], "つなぎ {} 回で、上限のため、いまある話題の一部（1回に最大 " + str(s["links_left_out"]["most"])
               + " 件）を渡していません。結ばれていないことは、関係が無いという意味ではありません"),
-             (s["refused_reports"], "根拠を確かめられず使わなかった、宛先違いの報告 {} 件")]
+             (s["refused_reports"], "根拠を確かめられず使わなかった、宛先違いの報告 {} 件"),
+             (len(s["missing_reviews"]), "確認の記録の番号が飛んでいます（{} 件。" + "・".join(s["missing_reviews"][:3])
+              + "）。「承認しない」か、その取り消しの記録が、失われたかもしれません")]
     lines += [f"  [確認] {text.format(n)}" for n, text in extra if n]
     lines += [f"  [読めません] セッション {b['session_id']}: {'; '.join(b['problems'])}" for b in s["broken_sessions"]]
-    lines += [f"  [壊れています] {b['path']}: {b['detail']}" for b in s["broken_calls"]]
+    lines += [f"  [壊れています] {b['path']}: {b['detail']}" for b in (*s["broken_calls"], *s["broken_reviews"])]
+    lines += ["  [確認] 読めない確認の記録があるので、「承認しない」とした候補も、未確認として示しています"] * bool(s["broken_reviews"])
     lines += [f"  [使えません] {b['call']}: {b['detail']}" for b in s["unusable_calls"]]
     return lines
 
@@ -1753,12 +1975,14 @@ def _topic_lines(item, events):
         also = f"（{'・'.join(note['also'])} にもあります）" if note.get("also") else ""
         when = f"  時期「{event.when['quote']}」" if event.when else ""
         return f"  {label}：{_said(event)}{'（AI のつなぎによる）' if note['linked'] else ''}{also}{when}"
-    lines, standing = [], _standing(item["origin"], item["state_label"], item["notes"])
+    verdict = item["reviewed"].get(item["id"])
+    lines, standing = [], _standing(item["origin"], item["state_label"], item["notes"], verdict)
     for note in sorted(item["notes"], key=lambda n: events[n["event"]].order):
         kind = events[note["event"]].event
         # 同じ内容としてまとめたことも、人は確かめていない。AI の判断か、同じ文の再送（Python）かも分ける
         label = (f"{'AI が同じ内容とした' if note['linked'] else '同じ文を再送した'}{EVENT_LABELS[kind]}（人は未確認）" if note["type"] == "same" else
-                 f"{EVENT_LABELS[kind]}の候補" if note["type"] == "candidate" else NOTE_LABELS[note["type"]])
+                 f"{EVENT_LABELS[kind]}の候補" if note["type"] == "candidate" else
+                 _approved_label(item["reviewed"][note["event"]], events[note["event"]]) if note["type"] == "approved" else NOTE_LABELS[note["type"]])
         lines.append(told(label + (f" [{note['state']}]" if "state" in note else ""), note))
         lines += ["  " + told(NOTE_LABELS[n["type"]], n) for n in note.get("then", ())]
     natures = [n for n, before in zip(item["natures"], [None, *item["natures"]]) if not before or n["nature"] != before["nature"]]
@@ -1769,10 +1993,29 @@ def _topic_lines(item, events):
         title = ("まとめた発言で述べられた方針の性質（この項目の性質にはしていません）" if item["nature"] == UNKNOWN else
                  "[確認] 方針の性質の読み取りが、発言によって違います")
         lines += [f"  {title}：{trail}"] * any(n["nature"] != item["nature"] for n in natures)
-        return [f"- [{standing}] {STAGES[item['stage']][0]} {_said(events[item['id']])}", *lines, *(f"  [印] {FLAG_LABELS[f]}" for f in item["flags"])]
+        head = [f"- [{standing}] {STAGES[item['stage']][0] + ' ' if item['stage'] else ''}{_said(events[item['id']])}"]
+        return [*head, *_verdict_lines(verdict), *lines, *(f"  [印] {FLAG_LABELS[f]}" for f in item["flags"])]
     lines += [f"  述べられた方針の性質：{trail}"] * bool(natures)
     ended = f" → {item['by']}「{events[item['by']].statement}」" if item["by"] in events else ""
     return [f"{item['id']}「{item['statement']}」", f"  {standing}{ended}", "  会話の読み取り（AI。人の確認なし）：", *("  " + line for line in lines)]
+
+
+def _approved_label(verdict, event):
+    """登録済みの判断の下に示す、承認した候補の見出し。"""
+    label = "人が承認した、この判断の終了" if verdict["operation"] else NOTE_LABELS["approved"]
+    if verdict["status"] == WAITING:
+        label += f"。確定を取り消したので、確認待ち（{verdict['proposal']}）"
+    if event.misdirected:
+        label += "。[確認] この発言は「宛先違い」とされています"
+    return label
+
+
+def _verdict_lines(verdict):
+    """「承認しない」とした記録の1行。"""
+    if not verdict or verdict["status"] != DISAPPROVED:
+        return []
+    memo = f" メモ「{verdict['memo']}」" if verdict["memo"] else ""
+    return [f"  人が「承認しない」としました（{verdict['review']}・{_local(sources.parse_time(verdict['at']))}）{memo}"]
 
 
 def list_topics(book, as_of=None):
@@ -1815,44 +2058,55 @@ SECTIONS = (
 
 def tally(items, events):
     """必ず見るものと、それに入れていないものの件数。items は、絞り込む前の一覧（無いのか、出していないだけなのかが、いつも分かるように）。"""
-    must = {k for i in items for k in i["must"]}
+    must, reviewed = {k for i in items for k in i["must"]}, {k: v for i in items for k, v in i["reviewed"].items()}
+    approved = {k for k, v in reviewed.items() if v["status"] == APPROVED}
     return {"must": len(must), "must_utterances": len({events[k].utterance for k in must}), "loose": len(_loose(items, events)),
             "related": sum(bool(_related(i)) for i in items),
-            "merged": len({k for i in items if i["origin"] == LEDGER for k in i["events"][1:]} - must),
+            "approved": len(approved), "disapproved": sum(v["status"] == DISAPPROVED for v in reviewed.values()),
+            "approved_misdirected": sum(bool(events[k].misdirected) for k in approved),
+            "merged": len({k for i in items if i["origin"] == LEDGER for k in i["events"][1:]} - must - reviewed.keys()),
             "task_purposes": sum(i["kind"] == PURPOSE and i["stage"] == 4 and i["state"] != MISDIRECTED and START[events[i["id"]].event] == DECIDED
                                  for i in items),
             "stages": {n: sum(i["stage"] == n for i in items) for n in STAGES}}
 
 
 def _related(item):
-    """review の「関係する決定」に並べるときの、登録済みの判断。項目自身の発言が必ず見るものなら、そちらに出ているので空。"""
-    return [] if item["id"] in item["must"] else item["related_registered"]
+    """review の「関係する決定」に並べるときの、登録済みの判断。項目自身の発言が必ず見るものか、人が「承認しない」としたものなら空。"""
+    return [] if item["id"] in item["must"] or item["id"] in item["reviewed"] else item["related_registered"]
 
 
 def _loose(items, events):
-    """どの登録済みの判断にも結ばれなかった、判断の「変更」「取り消し」「却下」。AI が結び漏れただけかもしれない。{ID: [入っている項目の ID]}。"""
+    """どの登録済みの判断にも結ばれなかった、判断の「変更」「取り消し」「却下」。AI が結び漏れただけかもしれない。{ID: [入っている項目の ID]}。
+
+    「宛先違い」とされた発言の中のものも、入れる（そう読んだのも AI なので、件数が 0 なら、本当に無いようにする）。
+    """
     places = {}
     for item in items:
-        for key in item["events"] if item["state"] != MISDIRECTED else ():
-            if events[key].kind == DECISION and events[key].event in ENDING and key not in item["must"]:
+        for key in item["events"]:
+            if events[key].kind == DECISION and events[key].event in ENDING and key not in item["must"] and key not in item["reviewed"]:
                 places.setdefault(key, []).append(item["id"])
     return places
 
 
 def _tally_lines(counts, misdirected):
     """必ず見るものに入れなかったものを、件数で示す（絞ったために、無いように見えないように）。"""
+    done = [f"{label} {counts[key]} 件" for key, label in (("approved", "承認済み（登録済みの判断の下。list）"), ("disapproved", "承認しなかった（list）")) if counts[key]]
+    lines = [f"  人の確認が済んだ候補：{'・'.join(done)}"] * bool(done)
+    lines += [f"  [確認] 承認した候補のうち、元の発言が「宛先違い」とされているもの {counts['approved_misdirected']} 件（list）"] * bool(counts["approved_misdirected"])
     return [f"必ず見るもの {counts['must_utterances']} 発言（読み取り {counts['must']} 件。引用と理由は review）。次のものは入れていません（消していません）：",
             f"  登録済みの判断に関係する決定 {counts['related']} 件（食い違うかもしれないもの。review）・"
             f"登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 {counts['loose']} 件（review）",
             f"  登録済みの判断の下にまとめた発言 {counts['merged']} 件（list）・個別の作業の目的の決定 {counts['task_purposes']} 件（list）・「宛先違い」とされた発言 {len(misdirected)} 件"
-            f"（status。うち、何も読み取っていないもの {sum(not m['read'] for m in misdirected)} 件）"]
+            f"（status。うち、何も読み取っていないもの {sum(not m['read'] for m in misdirected)} 件）", *lines]
 
 
 def _list_lines(summary, items, every, untouched, events, as_of, states, initial):
     """items: 示す項目。every: 状態で絞り込む前の全部（変わった後の状態のために出ない項目も、件数では黙って除かない）。"""
-    moved = sum(bool(i["by"]) and i["stage"] in (1, 2, 3) for i in every)
-    lines = [NOT_REVIEWED, *_summary_lines(summary), "一覧に無いことは、決まっていないことを意味しません", *_tally_lines(tally(every, events), summary["misdirected"]),
-             f"「{ORIGIN_LABELS[READING]}」は、すべて{UNREVIEWED}です。判断の見出しは方針の性質、[ ] は会話での状態です。どちらも、人が承認したかどうかは表しません",
+    moved, counts = sum(bool(i["by"]) and i["stage"] in (1, 2, 3) for i in every), tally(every, events)
+    others = f"「{VERDICT_LABELS[DISAPPROVED]}」と付いたもののほかは、" * bool(counts["disapproved"])
+    lines = [NOT_REVIEWED, *_summary_lines(summary), "一覧に無いことは、決まっていないことを意味しません", *_tally_lines(counts, summary["misdirected"]),
+             f"「{ORIGIN_LABELS[READING]}」は、{others}すべて{UNREVIEWED}です。"
+             "判断の見出しは方針の性質、[ ] は会話での状態です。どちらも、人が承認したかどうかは表しません",
              "1つの項目にまとめた発言は、AI が「同じ内容」「維持」などと読んだものか、同じ文の再送です。人が同じ件だと確かめたものではありません",
              "登録済みの判断の状態は、判断のログのものです。会話の読み取りでは変わりません",
              "①〜④は確認の段（どれから確かめるかの案）です。正しいか、承認したかは表しません：" + "／".join(
@@ -1888,7 +2142,8 @@ def review(book):
     said = Counter(e.utterance for e in events.values() if not e.registered)
     for item in items:
         for key, found in item["must"].items():
-            groups.setdefault(events[key].utterance, {}).setdefault(key, {"id": key, **found, "topics": []})["topics"].append(item["id"])
+            groups.setdefault(events[key].utterance, {}).setdefault(key, {"id": key, **found, "before": book.before(events[key]), "topics": []})["topics"].append(
+                item["id"])
         for key in _related(item):
             about.setdefault(key, []).append(item["id"])
 
@@ -1903,7 +2158,7 @@ def review(book):
     related = [{"registered": k, "topics": in_order(about[k])} for k in in_order(about)]
     places = _loose(items, events)
     loose = [{"id": k, "topics": places[k]} for k in in_order(places)]
-    shown = {k for m in must for r in m["readings"] for k in (*r["topics"], *r["registered"])}
+    shown = {k for m in must for r in m["readings"] for k in (*r["topics"], *r["registered"], *(k for k in r.get("again", ()) if k in by_id))}
     shown |= {k for r in related for k in (r["registered"], *r["topics"])} | {k for r in loose for k in r["topics"]}
     used = {k for i in shown for k in (*by_id[i]["events"], *by_id[i]["about"], *(n["event"] for n in by_id[i]["notes"]))}
     data = {"notice": NOT_REVIEWED, "initial_purpose": initial_purpose(book), "summary": book.summary(), "counts": tally(items, events),
@@ -1922,38 +2177,75 @@ def _source_lines(event):
     return ["  " + line for line in lines]
 
 
-def _review_lines(data, events):
-    topics, counts = {t["id"]: t for t in data["topics"]}, data["counts"]
+def _reading_lines(key, places, topics, events, why=(), name=None):
+    """1つの読み取り。項目自身の発言なら、一覧と同じ形（中にまとめた発言と、その後の発言つき）。ほかの項目に入った発言なら、どこに入っているかを示す。
 
-    def told(key, places, *why):
-        """1つの読み取り。項目自身の発言なら、一覧と同じ形（中にまとめた発言と、その後の発言つき）。ほかの項目に入った発言なら、どこに入っているかを示す。"""
-        event = events[key]
-        head, *rest = _topic_lines(topics[key], events) if key in places else [
-            f"- [{UNREVIEWED}] {EVENT_LABELS[event.event]} {_said(event)}",
-            *(f"  AI が、{k}「{topics[k]['statement']}」の中にまとめています（人は未確認）" for k in places), *(f"  [印] {FLAG_LABELS[f]}" for f in event.flags)]
-        return [head, *why, *_source_lines(event), *rest]
-    lines = [data["notice"], *_summary_lines(data["summary"]), *_tally_lines(counts, data["summary"]["misdirected"]), _purpose_line(data["initial_purpose"]),
-             "", f"## 必ず見るもの {counts['must_utterances']} 発言（読み取り {counts['must']} 件）"]
+    name: 読み取りの ID から、先頭に付ける番号を返す関数（番号で選ぶ画面だけで使う）。
+    """
+    event, verdict = events[key], next((topics[k]["reviewed"][key] for k in places if key in topics[k]["reviewed"]), None)
+    head, *rest = _topic_lines(topics[key], events) if key in places else [
+        f"- [{VERDICT_LABELS[verdict['status']] if verdict else UNREVIEWED}] {EVENT_LABELS[event.event]} {_said(event)}",
+        *(f"  AI が、{k}「{topics[k]['statement']}」の中にまとめています（人は未確認）" for k in places if not verdict),
+        *(f"  {_approved_label(verdict, event)}：{k}「{topics[k]['statement']}」" for k in places if verdict and verdict["status"] != DISAPPROVED),
+        *_verdict_lines(verdict), *(f"  [印] {FLAG_LABELS[f]}" for f in event.flags)]
+    return [_numbered(head, key, name), *why, *_source_lines(event), *rest]
+
+
+def _numbered(line, key, name):
+    return f"[{name(key)}] {line[2:]}" if name else line
+
+
+def _before_lines(before):
+    """同じ発言について、人が前に確かめたこと（Candidates.before）。"""
+    lines = [f"  {'[確認] 前に、同じ所の候補' if d['reread'] else '同じ発言'}から承認した、登録済みの{dm.KIND_LABELS[d['kind']]} {d['id']}（{_registered_label(d)}）："
+             f"「{_one_line(d['statement'])}」" for d in before["registered"]]
+    return lines + [f"  前に、同じ所の候補を「承認しない」としました（{d['review']}・{_local(sources.parse_time(d['at']))}）：「{d['statement']}」"
+                    for d in before["disapproved"]]
+
+
+def _review_lines(data, events):
+    rest = "／".join(f"{STAGES[n]} {data['counts']['stages'][n]} 件" for n in (2, 3, 4))
+    return [*_head_lines(data), "", *_must_lines(data, events), "", *_other_lines(data, events), "",
+            f"そのほかは、確かめなくても、未確認のまま残ります（list）：{rest}"]
+
+
+def _head_lines(data):
+    """抜けの件数と、必ず見るものに入れなかったものの件数、当初の目的。"""
+    return [data["notice"], *_summary_lines(data["summary"]), *_tally_lines(data["counts"], data["summary"]["misdirected"]), _purpose_line(data["initial_purpose"])]
+
+
+def _must_lines(data, events, name=None):
+    """必ず見るもの。name があれば、読み取りごとに、選ぶための番号を付ける。"""
+    topics, counts = {t["id"]: t for t in data["topics"]}, data["counts"]
+    lines = [f"## 必ず見るもの {counts['must_utterances']} 発言（読み取り {counts['must']} 件）"]
     for number, said in enumerate(data["must"], start=1):
         others = f"（ほかの読み取り {said['other_readings']} 件は list）" if said["other_readings"] else ""
-        lines += ["", f"{number}. {_local(datetime.fromisoformat(said['at']))} の発言{others}"]
+        lines += ["", f"{'■' if name else f'{number}.'} {_local(datetime.fromisoformat(said['at']))} の発言{others}"]
         for reading in said["readings"]:
             why = "、".join(MUST_LABELS[w].format(EVENT_LABELS[events[reading["id"]].event]) for w in reading["why"])
             known = [f"  登録済みの判断 {k}（{topics[k]['state_label']}）：「{topics[k]['statement']}」" for k in reading["registered"]]
-            lines += told(reading["id"], reading["topics"], f"  見る理由：{why}", *known)
-    lines += ["", f"## 登録済みの判断に関係する決定 {counts['related']} 件",
-              "食い違うかもしれないものです。どちらも残しています。どちらが正しいかは、決めていません。登録済みの判断は変わっていません"]
+            known += [f"  「承認しない」とした候補：{_said(events[k])}" for k in reading.get("again", ())]
+            lines += _reading_lines(reading["id"], reading["topics"], topics, events,
+                                    [f"  見る理由：{why}", *known, *_before_lines(reading["before"])], name)
+    return lines
+
+
+def _other_lines(data, events, name=None):
+    """必ず見るものに入れていない、登録済みの判断に関係する決定と、どの登録済みの判断にも結ばれなかった「変更」など。"""
+    topics, counts = {t["id"]: t for t in data["topics"]}, data["counts"]
+    lines = [f"## 登録済みの判断に関係する決定 {counts['related']} 件",
+             "食い違うかもしれないものです。どちらも残しています。どちらが正しいかは、決めていません。登録済みの判断は変わっていません"]
     seen = set()
     for group in data["related"]:
         known = topics[group["registered"]]
         lines += ["", f"{known['id']}（{known['state_label']}）「{known['statement']}」"]
         for key in group["topics"]:
-            lines += [_topic_lines(topics[key], events)[0], *(["  （原文は、上にあります）"] if key in seen else _source_lines(events[key]))]
+            lines += [_numbered(_topic_lines(topics[key], events)[0], key, name),
+                      *(["  （原文は、上にあります）"] if key in seen else _source_lines(events[key]))]
             seen.add(key)
-    lines += ["", f"## 登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 {counts['loose']} 件",
-              "登録済みの判断のことなのに、AI が結び漏れたものが混ざっているかもしれません", *(line for r in data["loose"] for line in told(r["id"], r["topics"]))]
-    rest = "／".join(f"{STAGES[n]} {counts['stages'][n]} 件" for n in (2, 3, 4))
-    return lines + ["", f"そのほかは、確かめなくても、未確認のまま残ります（list）：{rest}"]
+    return lines + ["", f"## 登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 {counts['loose']} 件",
+                    "登録済みの判断のことなのに、AI が結び漏れたものが混ざっているかもしれません",
+                    *(line for r in data["loose"] for line in _reading_lines(r["id"], r["topics"], topics, events, (), name))]
 
 
 def find_event(book, name):
@@ -1969,11 +2261,19 @@ def find_event(book, name):
     return (events[matches[0]], True) if matches[0] in events else (old[matches[0]], False)
 
 
+def _laps(a, b):
+    """2つの引用のリストに、同じ発言の、重なる所があるか。"""
+    return any(p["utterance_id"] == q["utterance_id"] and p["start"] < q["end"] and q["start"] < p["end"] for p in a for q in b)
+
+
 def _overlaps(a, b):
     """同じ発言の、重なる所を根拠にしているか（読み直しの前後で、対応を探すため）。"""
-    return a.kind == b.kind and a.session_id == b.session_id and any(
-        p["utterance_id"] == q["utterance_id"] and p["start"] < q["end"] and q["start"] < p["end"]
-        for p in a.evidence for q in b.evidence)
+    return a.kind == b.kind and a.session_id == b.session_id and _laps(a.evidence, b.evidence)
+
+
+def _same_place(a, b):
+    """同じ件の読み取りとみなせるほど、根拠が同じか。「1と3を承認します」のように、短い言葉がいくつもの案を指すことがあるので、AI の案の所も見る。"""
+    return _overlaps(a, b) and (not (a.ai or b.ai) or _laps(a.ai, b.ai))
 
 
 def show(book, name):
@@ -1981,10 +2281,14 @@ def show(book, name):
     event, is_current = find_event(book, name)
     events, state = book.state()
     calls = {c.id: c for c in book.calls}
-    data = {"event": event_json(event), "current": is_current, "topics": [], "history": [], "notice": NOT_REVIEWED}
+    verdict = state.reviewed.get(event.id)
+    data = {"event": event_json(event), "current": is_current, "topics": [], "history": [], "reviewed": verdict, "reviews": _reviews_of(book, event),
+            "before": None if event.registered else book.before(event),
+            "notice": APPROVED_NOTICE if verdict and verdict["status"] == APPROVED else NOT_REVIEWED}
     if is_current:
         data["topics"] = [topic_json(state.topics[k], events, state) for k in state.places(event.id)]
-        data["history"] = [event_json(e) for e in sorted((events[k] for k in state.history(event.id)), key=lambda e: e.order)]
+        data["history"] = [{**event_json(e), "reviewed": state.reviewed.get(e.id)}
+                           for e in sorted((events[k] for k in state.history(event.id)), key=lambda e: e.order)]
     if event.call:
         def read(key):
             call = calls[key]
@@ -1999,7 +2303,32 @@ def show(book, name):
     return data
 
 
-def _show_lines(data):
+def _reviews_of(book, event):
+    """この候補を人が確かめた経緯 [{"at", "action", "id", "about", "memo"}]（古い順）。登録・変更の取り消しと却下、「承認しない」の取り消しも残る。"""
+    ledger = dm.replay(book.ledger.events)
+
+    def mine(row):
+        return (row.get("candidate") or {}).get("id") == event.id and row.get("project") == book.project
+    decisions = {d["id"] for d in ledger["decisions"].values() if mine(d)}
+    proposals = {k for k, p in ledger["proposals"].items() if mine(p) or p.get("new_decision_id") in decisions}
+    changes = {k for k, c in ledger["changes"].items() if c.get("decision_id") in decisions or c.get("proposal_id") in proposals}
+    found = [(r["at"], r["action"], r["review_id"], None, r.get("memo")) for r in book.reviews for c in r["candidates"] if c["id"] == event.id]
+    for e in book.ledger.events:  # 書いた順。1回の承認で書いた登録と変更のように、日時が同じものも、この順のまま並べる
+        if e["event"] in (dm.EVENT_ADD, dm.EVENT_CHANGE) and e["change_id"] in changes:
+            found.append((e["timestamp"], e.get("operation") or "approve", e["change_id"], e.get("decision_id") or e["target_decision_id"], None))
+        elif e["event"] == dm.EVENT_REVERT and e["change_id"] in changes:
+            found.append((e["timestamp"], "revert", e["revert_id"], e["change_id"], None))
+        elif e["event"] == dm.EVENT_REJECT and e["proposal_id"] in proposals:
+            found.append((e["timestamp"], "reject", e["reject_id"], e["proposal_id"], None))
+    return [dict(zip(("at", "action", "id", "about", "memo"), row)) for row in sorted(found, key=lambda row: sources.parse_time(row[0]))]
+
+
+REVIEW_ACTIONS = {"approve": "承認して登録", dm.OP_REPLACE: "承認して置き換え", dm.OP_CORRECT: "承認して訂正", dm.OP_END: "承認して終了", "revert": "登録・変更の取り消し",
+                  "reject": "確認待ちの却下", DISAPPROVE: "「承認しない」とした", RESTORE: "「承認しない」の取り消し"}
+
+
+def _show_lines(data, name=None):
+    """name があれば、経緯の読み取りに、選ぶための番号を付ける。"""
     event, lines = data["event"], []
     if event["registered"]:
         lines += [f"{event['id']}「{event['statement']}」", f"  登録済み（{_registered_label(event)}）"]
@@ -2021,17 +2350,26 @@ def _show_lines(data):
         lines += [f"  [印] {FLAG_LABELS[f]}" for f in event["flags"]]
     for topic in data["topics"]:
         if topic["origin"] == READING:
-            standing = _standing(READING, topic["state_label"], topic["notes"])
+            standing = _standing(READING, topic["state_label"], topic["notes"], topic["reviewed"].get(topic["id"]))
             lines.append(f"  会話での状態：{standing}（{topic['id']}）" + ("AI のつなぎによる" if topic["linked"] else ""))
             if topic["id"] != event["id"]:
                 lines.append(f"  「{topic['statement']}」の項目にまとめています（人が同じ件だと確かめたものではありません）")
+        elif data["reviewed"]:
+            lines.append(f"  人が確かめた結果：{VERDICT_LABELS[data['reviewed']['status']]}（登録済みの判断 {topic['id']}「{topic['statement']}」）")
         elif topic["id"] != event["id"]:
             lines.append(f"  登録済みの判断 {topic['id']} についての発言と読み取りました（人は未確認。登録済みの判断は、会話の読み取りでは変わりません）")
+    lines += _before_lines(data["before"]) if data["before"] else []
+    if data["reviews"]:
+        lines.append("人が確かめた経緯：")
+        lines += [f"  {_local(sources.parse_time(r['at']))} {REVIEW_ACTIONS[r['action']]}（{'・'.join(filter(None, (r['about'], r['id'])))}）"
+                  + (f" メモ「{r['memo']}」" if r["memo"] else "") for r in data["reviews"]]
     if data["history"]:
-        lines.append(f"経緯（「登録済み」のほかは AI の読み取りで、{UNREVIEWED}）：")
+        done = any(e["reviewed"] for e in data["history"])
+        lines.append(f"経緯（「登録済み」のほかは AI の読み取りで、{'印の無いものは' * done}{UNREVIEWED}）：")
         for e in data["history"]:
-            label = "登録済み" if e["registered"] else EVENT_LABELS[e["event"]]
-            lines.append(f"  {_local(datetime.fromisoformat(e['at']))} {label}「{e['statement']}」 {e['id']}")
+            label = "登録済み" if e["registered"] else EVENT_LABELS[e["event"]] + (f"・{VERDICT_LABELS[e['reviewed']['status']]}" if e["reviewed"] else "")
+            number = f"[{name(e['id'])}] " if name and not e["registered"] else ""
+            lines.append(f"  {number}{_local(datetime.fromisoformat(e['at']))} {label}「{e['statement']}」 {e['id']}")
     if "read" in data:
         read = data["read"]
         lines.append(f"読み取り：{read['read_at'][:16]} 版 {read['version']} 指定したモデル {read['settings']['model']}"
@@ -2050,7 +2388,8 @@ def _show_lines(data):
 
 def verify(book):
     """保存した記録を点検する（読み取りだけ）。"""
-    errors = [f"{b['path']}: {b['detail']}" for b in book.broken]
+    errors = [f"{b['path']}: {b['detail']}" for b in (*book.broken, *book.broken_reviews)]
+    errors += [f"{REVIEWS_DIR}/{name}.json: 記録がありません（番号が飛んでいます）" for name in book.missing_reviews]
     errors += [f"セッション {s.id}: {'; '.join(s.problems[:3])}" for s in book.sessions if s.problems]
     errors += [f"{r.call.id}: {r.problem}" for r in (*book.readings, *book.earlier) if r.problem]
     errors += [f"{u['call']}: {u['detail']}" for u in book.unusable_links]
@@ -2070,9 +2409,14 @@ def verify(book):
         lost = [k for k in source["new"] + source["topics"] if k not in made] if call.process == LINK else []
         if lost:
             errors.append(f"{call.id}: つないだできごとがありません: {'、'.join(lost[:3])}")
+    contents = {e.id: content_sha256(e) for r in (*book.readings, *book.earlier) for e in r.events}
+    errors += [f"{r['review_id']}: 確かめた候補 {c['id']} が、読み取りの中に無いか、内容が違います"
+               for r in book.reviews for c in r["candidates"] if contents.get(c["id"]) != c["content_sha256"]]
+    errors += [f"{a['decision']}: 承認した候補 {a['candidate']['id']} の内容が、いまの読み取りと違います" for a in book.ledger.approvals()
+               if contents.get(a["candidate"]["id"], a["candidate"]["content_sha256"]) != a["candidate"]["content_sha256"]]
     temporary = book.store / TMP_DIR
     left = len(list(temporary.iterdir())) if temporary.is_dir() else 0
-    return {"calls": len(book.calls), "errors": errors, "temporary_files": left}
+    return {"calls": len(book.calls), "reviews": len(book.reviews), "errors": errors, "temporary_files": left}
 
 
 # --- CLI ---
@@ -2185,7 +2529,8 @@ def _command(args, out, ask):
         lines, code = _review_lines(data, events), _attention(data["summary"])
     else:
         data = verify(book)
-        lines = [f"呼び出しの記録 {data['calls']} 件・書きかけの一時ファイル {data['temporary_files']} 件・不整合 {len(data['errors'])} 件"]
+        lines = [f"呼び出しの記録 {data['calls']} 件・確認の記録 {data['reviews']} 件・書きかけの一時ファイル {data['temporary_files']} 件・"
+                 f"不整合 {len(data['errors'])} 件"]
         lines += [f"- [不整合] {e}" for e in data["errors"][:50]]
         code = 1 if data["errors"] else 0
     devlog._emit(out, data, args.json, [devlog._printable(line) for line in lines])

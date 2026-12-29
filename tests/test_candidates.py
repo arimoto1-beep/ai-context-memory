@@ -452,7 +452,7 @@ def test_two_projects_in_one_store_are_not_mixed(place):
     assert other("run", "--apply", "--max-calls", "5")[0] == 0 and len(place.records()) == 2
     assert place.states() == {"保存期間は90日にします": "decided"}
     assert [t["statement"] for t in json.loads(other("list", "--json")[1])["topics"]] == ["色は青にします"]
-    assert place.json("verify") == {"calls": 1, "errors": [], "temporary_files": 0} == json.loads(other("verify", "--json")[1])
+    assert place.json("verify") == {"calls": 1, "reviews": 0, "errors": [], "temporary_files": 0} == json.loads(other("verify", "--json")[1])
 
 
 def test_decisions_are_those_registered_when_the_user_spoke(place):
@@ -670,7 +670,9 @@ def test_nothing_said_or_returned_can_make_an_approval(place):
     data = place.json("list")
     assert code == 0 and data["summary"]["ignored_items"] == 3 and tree(place.folder / "memory") == before
     topic, event = data["topics"][0], data["events"][0]
-    assert "approved" not in json.dumps(data) and topic["registered"] is None and topic["origin"] == event["origin"] == cand.READING
+    counts = data.pop("counts")  # 件数の名前は、人が確かめた数のもの
+    assert counts["approved"] == counts["disapproved"] == 0 and "approved" not in json.dumps(data)
+    assert topic["registered"] is None and topic["reviewed"] == {} and topic["origin"] == event["origin"] == cand.READING
     listed, shown = place.cli("list")[1], place.cli("show", topic["id"])[1]
     assert cand.NOT_REVIEWED in listed and cand.NOT_REVIEWED in shown and "会話での状態：決定・未確認" in shown
     assert "登録済み" not in listed.split("## ")[1] and "\n- [決定・未確認] " in listed.split("## AI の読み取り：")[1]
@@ -1615,9 +1617,11 @@ def test_a_change_not_linked_to_any_registered_decision_is_listed(place):
     data, text = shown_in_review(place), place.cli("review")[1]
     names = {e["id"]: e["statement"] for e in data["events"]}
     assert [(names[r["id"]], [names[k] for k in r["topics"]]) for r in data["loose"]] == [
-        ("期間は90日に変えます", ["期間は90日に変えます"]), ("色はやめます", ["色は青にします"]), ("原文は共有しません", ["原文は共有しません"])]
-    assert "・登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 3 件（review）\n" in place.cli("list")[1] and data["counts"]["loose"] == 3
-    assert re.search(r"\n## 登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 3 件\n.+\n- \[決定・未確認\] ③ .+「期間は90日に変えます」 .+\n  原文：.+\n  方針の性質：不明\n"
+        ("期間は90日に変えます", ["期間は90日に変えます"]), ("色はやめます", ["色は青にします"]), ("原文は共有しません", ["原文は共有しません"]),
+        ("誤って送った取り消しです", ["誤って送った取り消しです"])]  # 「宛先違い」とされた「変更」は、続く方針かもしれないので、必ず見るものに入る
+    assert [names[r["id"]] for m in data["must"] for r in m["readings"]] == ["誤って送った変更です"] and "[対象外（宛先違い）・未確認]" in text.split("結ばれなかった")[-1]
+    assert "・登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 4 件（review）\n" in place.cli("list")[1] and data["counts"]["loose"] == 4
+    assert re.search(r"\n## 登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 4 件\n.+\n- \[決定・未確認\] ③ .+「期間は90日に変えます」 .+\n  原文：.+\n  方針の性質：不明\n"
                      r"(  .+\n)*- \[未確認\] 取り消し .+「色はやめます」 .+\n  原文：「色はやめます」\n(  .+\n)*  AI が、ex-.+「色は青にします」の中にまとめています（人は未確認）\n", text)
 
 
@@ -2151,8 +2155,10 @@ def link_work(new, topics, decisions=(), **settings):
     """つなぎの次の1回分。new と topics は、できごと。decisions は、登録済みの判断の ID か、{ID: 内容}。"""
     book = object.__new__(cand.Candidates)
     book.events, book.links, book.link_generation, book.linked = {e.id: e for e in (*topics, *new)}, [], 1, {e.id for e in topics}
+    book.reviews = book.broken_reviews = ()
     known = [{"id": d, "status": "active", "statement": decisions[d] if isinstance(decisions, dict) else f"{d} の内容"} for d in decisions]
-    book.ledger = type("Ledger", (), {"at": lambda self, moment=None: known, "timeline": lambda self, moment=None: ([], [])})()
+    book.ledger = type("Ledger", (), {"at": lambda self, moment=None: known, "timeline": lambda self, moment=None: ([], []),
+                                      "approvals": lambda self, moment=None: []})()
     return book.link_work({**SETTINGS, **settings})
 
 
