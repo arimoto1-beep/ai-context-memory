@@ -2,6 +2,7 @@
 
     acm-candidates <場所の指定> plan                           未処理の区間、呼び出しの回数、文字数
     acm-candidates <場所の指定> run --apply --max-calls <回数>   未処理の区間を AI に読ませる
+    acm-candidates <場所の指定> review                         人が必ず見るもの（発言ごと。引用つき）
     acm-candidates <場所の指定> status | list | show <ID> | verify
     場所の指定: --store <候補の保存先> --devlog <D1 の保存先> --decisions <判断のログ> --project <プロジェクト名>
 
@@ -14,6 +15,7 @@
 - **会話の中でどうなったか（検討の状態）と、人が確かめたか（承認の状態）は別のもの**。ここで計算するのは前者だけ
 - **AI の読み取りと、登録済みの判断（判断のログ）は別のもの**。登録済みの判断の状態は判断のログだけで決まり、会話の読み取りでは変わらない
 - **どういう種類の方針か（方針の性質）も、その2つとは別のもの**。根拠の抜き出しを確かめられなければ「不明」にする
+- **人が必ず見るものは、まとめた後の項目からではなく、1つ1つの読み取りから直接に決める**（must_see）
 - モデルは、処理ごとに設定ファイルで決める。コードに既定のモデルは無い。指定が無ければ AI を呼ばない
 - 会話の記録（D1）と判断のログは読むだけ
 
@@ -28,6 +30,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -90,9 +93,14 @@ ACTIVE = LIVE + (DECIDED,)  # まだ終わっていない
 ACTS = {"defer": LIVE, "decline": LIVE, "withdraw": ACTIVE, "affirm": ACTIVE, "unclear": ACTIVE}
 STILL = ("affirm", "unclear")
 INSIDE = ("same", *ACTS)  # 項目に入った発言の、入り方
+ENDING = ("change", "withdraw", "decline")  # 決まっていることを、変える・やめる・採らないという発言
 
 # 確認の段。人がどれから確かめるかの案で、検討の状態・性質・承認の状態のどれでもない
-STAGES = {1: "①全体の目的の決定と、登録済みの判断の変更の候補", 2: "②続く方針の決定", 3: "③続く方針かを決められない決定", 4: "④そのほか（見たいときだけ見る）"}
+STAGES = {1: "①必ず見るもの（登録済みの判断の変更・取り消し・却下の候補と、全体の目的）", 2: "②続く方針の決定", 3: "③続く方針かを決められない決定",
+          4: "④そのほか（見たいときだけ見る）"}
+# 必ず見る理由（must_see）。{} には、起きたことの種類が入る
+MUST_LABELS = {"registered": "登録済みの判断への「{}」と読まれた", "purpose": "プロジェクト全体の目的の「{}」と読まれた",
+               "misdirected": "「宛先違い」とされ、対象外になっている。宛先違いが誤りなら、この「{}」を取りこぼす"}
 
 DECISION_RELATIONS = ("same", "related")
 PURPOSE_RELATIONS = {"same": "言い直し", "adds": "追加", "emphasis": "重点の変更", "replaces": "置き換え", "unsure": "分からない"}
@@ -123,7 +131,10 @@ NEGATIVE = re.compile("ない|なく|ません|せず|ずに|不要|不可|禁�
 SHORT_QUOTE = 15  # これより短い引用は、それだけでは中身が分からないとみなす
 MIN_CUT = 200  # 文脈に入れる発言の一部が、これより短くなるなら入れない
 MAX_PROMPT = 150_000  # 1回の呼び出しで渡す文字数の上限。設定でも、長い発言でも超えない（第1回の実測では、1文字が約0.85トークン）
-NEAR_LIMIT = 0.8  # つなぎに渡す量が、設定の上限のここまで来たら知らせる
+# つなぎで、いまある話題を全部は渡せないとき
+NEW_SHARE = 1 / 3  # 新しいできごとに使う量（設定の上限に対する割合）。残りを、登録済みの判断（全部）と、選んだ話題に使う
+NEAR_SHARE = 0.7  # 話題に使う量のうち、新しいできごとに文の近いものから選ぶ割合。残りは、新しいものから選ぶ
+LINE_CHARS = 30  # 話題1件の行の、文のほか（番号・状態・日時）の長さの見積もり
 
 DROP_LABELS = {
     "no_quote": "利用者の発言の引用が無い",
@@ -133,6 +144,7 @@ DROP_LABELS = {
 # 記録して次へ進む失敗。これ以外（ログインしていない・利用枠の上限・CLI が無いなど）は、記録せずに止める
 RECORDED_ERRORS = ("timeout", "no_text")
 NOT_REVIEWED = "この読み取りは、人の確認を受けていません。方針として使わないでください"
+NO_INITIAL_PURPOSE = "当初の目的：未登録（会話からは決められません。ログで最初に見つかった目的を、代わりに使わないでください）"
 
 EXTRACT_INSTRUCTION = """\
 利用者と開発AIの会話を読み、利用者の「判断」と「目的」について起きたことを、1件ずつ書き出してください。
@@ -650,6 +662,7 @@ class Reading:
     dropped: list = field(default_factory=list)  # 落とした項目 {"id", "why", "statement"}
     untouched: list = field(default_factory=list)  # 項目にも skipped にも出ていない利用者の発言の ID
     misdirected: list = field(default_factory=list)  # 宛先違いの報告。target が、誤って送られた発言。ほかは、そう分かる所
+    set_aside: list = field(default_factory=list)  # 「宛先違い」として、何も書き出さなかった利用者の発言の ID
     refused: int = 0  # 根拠を確かめられず、使わなかった宛先違いの報告
     ignored: int = 0  # 決めていない項目の数
     problem: str = None  # あれば、この読み取りは使えない
@@ -707,7 +720,7 @@ def read_extract(call, rows_by_id):
                 return item["nature"], basis
         return UNKNOWN, None
 
-    events, touched = {}, {n for n, _ in output["skipped"]}
+    events, used, touched = {}, set(), {n for n, _ in output["skipped"]}
     for item in output["items"]:
         event_id = f"{call.id}.{item['no']}"
         found = [spoken(q, True) for q in item["user"]]
@@ -716,7 +729,7 @@ def read_extract(call, rows_by_id):
         if why:
             reading.dropped.append({"id": event_id, "why": why, "statement": item["statement"]})
             continue
-        touched |= {q["n"] for q in evidence}
+        used |= {q["n"] for q in evidence}
         last = max(q["n"] for q in evidence)  # 複数の発言が根拠なら、最後の発言の日時を、できごとの日時とする
         row = rows[last - 1]
         flags = []
@@ -771,7 +784,9 @@ def read_extract(call, rows_by_id):
         else:
             reading.refused += 1
     reading.events = list(events.values())
-    reading.untouched = [r.id for n, r in enumerate(rows, start=1) if n > inside and r.user and n not in touched]
+    wrong = {n for n, why in output["skipped"] if why == "misdirected"}
+    reading.set_aside = [r.id for n, r in enumerate(rows, start=1) if n > inside and r.user and n in wrong - used]
+    reading.untouched = [r.id for n, r in enumerate(rows, start=1) if n > inside and r.user and n not in touched | used]
     return reading
 
 
@@ -804,6 +819,7 @@ class State:
     topics: dict = field(default_factory=dict)  # 独立した項目
     inside: dict = field(default_factory=dict)  # ほかの項目に入った発言 → {項目の ID: つなぎによるか}
     near: dict = field(default_factory=dict)  # 直接に関係するとされた発言
+    must: dict = field(default_factory=dict)  # 必ず見る読み取り（must_see）
 
     def places(self, key):
         """その発言がある項目 {ID: つなぎによるか}。"""
@@ -982,7 +998,60 @@ def compute(events, ends=(), as_of=None):
         for ref in sorted(result.near.get(key, ()), key=lambda k: by_id[k].order):
             if not shown & {ref, *result.places(ref)}:
                 note(key, "related", ref, all(linked for k, linked in (*by_id[ref].follows, *by_id[ref].same) if k == key))
+    wrong = {k for k, t in topics.items() if t.state == MISDIRECTED}
+    # 「宛先違い」という読み取りも間違いかもしれないので、それが無かったものとして計算した状態で決める
+    result.must = must_see(events, compute([replace(e, misdirected=None) for e in events], ends) if wrong else result, wrong)
     return result
+
+
+def touches(event, events, state, beyond=()):
+    """その発言が受けている、登録済みの判断の ID。直接に受けたものと、その判断の下にまとめた発言を通したもの。
+
+    どの判断のことか決められないものは、全部を返す。後から登録された判断は含めない（それを変えようとした発言ではない）。
+    beyond: 会話の項目を受けているとき、はじめの状態がこのどれかの項目なら、その項目が受けている判断も含める。
+    """
+    def direct(event):
+        return {k for ref, *_ in (*event.follows, *event.same, *event.relations) for k in state.places(ref) if events[k].registered}
+    items = set()
+    for ref, *_ in (*event.follows, *event.same):
+        for topic in (state.topics[k] for k in state.places(ref) if not events[k].registered):
+            if topic.first in beyond:
+                items |= {ref, topic.id, *(n["event"] for n in topic.notes if n["type"] == "same")}
+    return direct(event).union(*(direct(events[k]) for k in items if events[k].order < event.order))
+
+
+def must_see(events, state, wrong):
+    """人が必ず見る読み取り {ID: {"why": [理由], "registered": [関係する登録済みの判断の ID]}}。wrong は、「宛先違い」とされたもの。
+
+    まとめた後の項目からではなく、1つ1つの読み取りから直接に決める。AI が項目のまとめ方を間違えても、黙って外れないようにするため。
+
+    - 登録済みの判断への「変更」「取り消し」「却下」。「同じ内容」とされていても、ほかの発言を通していても、どの判断のことか決められなくても。
+      「変更」は、その判断に関係する会話の項目を受けたものも含める
+    - プロジェクト全体の目的について、決めた・変えた・続ける・やめる・採らないと述べたこと（範囲の読み取りが無いものも含める）
+    - 「宛先違い」とされた発言の、上の2つと、続く方針の決定
+
+    登録済みの判断との単なる食い違い（topic_json の related_registered）と、どの判断にも結ばれなかった「変更」などは入れない。どちらも review に並べる。
+    """
+    by_id, found = {e.id: e for e in events}, {}
+    for event in by_id.values():
+        if event.registered:
+            continue
+        about = touches(event, by_id, state, STATE_LABELS if event.event == "change" else ()) if event.event in ENDING else ()
+        why = ["registered"] * bool(about)
+        why += ["purpose"] * (event.kind == PURPOSE and event.level != "task" and event.event not in ("raise", "defer", "unclear"))
+        if event.id in wrong:
+            settled = event.kind == DECISION and START[event.event] == DECIDED and _nature_stage([event]) != 4
+            why = ["misdirected", *why] if why or settled else []
+        if why:
+            found[event.id] = {"why": why, "registered": sorted(about, key=lambda k: by_id[k].order)}
+    return found
+
+
+def _nature_stage(said):
+    """決定の段を、述べられた方針の性質から決める。2 = 続く方針、3 = 続く方針か決められない、4 = その作業限り。"""
+    if any(e.nature in LASTING for e in said):
+        return 2
+    return 3 if any(e.nature == UNKNOWN or "maybe_lasting" in e.flags for e in said) else 4
 
 
 def connect(events, edges):
@@ -1136,6 +1205,10 @@ class Candidates:
             again = len(self.places.get(self.rows[(event.session_id, event.utterance_id)].key, ())) > 1
             self.events[event.id] = replace(event, misdirected=min(wrong, key=lambda r: r["at"]) if wrong else None,
                                             flags=event.flags + (["same_text"] if again else []))
+        # 「宛先違い」とされた発言。報告されたものと、何も書き出されなかったもの。{(セッション, 発言): 読み取ったできごとがあるか}
+        wrong = {*reports, *((r.call.record["input"]["session_id"], u) for r in self.readings for u in r.set_aside)}
+        read = {(e.session_id, q["utterance_id"]) for e in self.events.values() for q in e.evidence}
+        self.misdirected = {k: k in read for k in sorted(wrong, key=lambda k: self.rows[k].order)}
         for key, earlier in self._resent().items():
             self.events[key] = replace(self.events[key], same=[(k, False) for k in earlier])
         self.links = [c for c in self.calls if c.process == LINK]
@@ -1235,7 +1308,11 @@ class Candidates:
                 "decisions_at": last.isoformat(), "decisions": _versions(decisions)}, extract_input(segment.before, segment.body, decisions)
 
     def link_work(self, settings, redo=False, retry=False):
-        """つなぎの次の1回分。無ければ None。上限に入りきらなければ、省かずに CandidateError にする。"""
+        """つなぎの次の1回分。無ければ None。
+
+        登録済みの判断は、いつも全部渡す（入らなければ CandidateError にする）。いまある話題は、入りきるうちは全部渡し、入りきらなければ選んで渡して、
+        渡さなかった件数（left_out）を記録に残す。漏れても、同じ内容の候補が2つ並ぶだけで、登録済みの判断には響かない。
+        """
         version, generation, done = version_of(LINK, settings), self.link_generation, self.linked
         if redo and any(c.ok and c.generation == generation and c.version != version and set(c.units) & done for c in self.links):
             generation = redo_generation(self.links, generation, version)
@@ -1251,23 +1328,34 @@ class Candidates:
         if len(new) + len(topics) + len(decisions) < 2:
             return None  # つなぐ相手がまだ無い
 
-        def text(count):
-            return link_input(new[:count], topics, decisions)
-        fits, limit = 0, len(new)  # 入りきる件数を求める。残りは次の回に渡す
-        while fits < limit:
-            middle = (fits + limit + 1) // 2
-            fits, limit = (middle, limit) if len(text(middle)) <= settings["max_chars"] else (fits, middle - 1)
-        if not fits:
-            raise CandidateError(f"つなぎに渡す量が上限を超えます（1件ずつ渡しても {len(text(1))} 文字、上限 {settings['max_chars']} 文字）。"
-                                 "一部を省くことはしません。設定の link の max_chars を見直してください")
-        return {"generation": generation, "text": text(fits), "input": {
-            "new": [e.id for e in new[:fits]], "topics": [e.id for e, _ in topics], "decisions": _versions(decisions)}}
+        limit = settings["max_chars"]
+
+        def fits(size, topics, decisions):
+            """size 文字に入りきる、新しいできごとの件数。残りは次の回に渡す。"""
+            low, high = 0, len(new)
+            while low < high:
+                middle = (low + high + 1) // 2
+                low, high = (middle, high) if len(link_input(new[:middle], topics, decisions)) <= size else (low, middle - 1)
+            return low
+        most = fits(limit, [], decisions)
+        if not most:
+            raise CandidateError(f"つなぎに渡す量が上限を超えます（登録済みの判断と、新しいできごと1件だけで {len(link_input(new[:1], [], decisions))} 文字、"
+                                 f"上限 {limit} 文字）。登録済みの判断を省くことはしません。設定の link の max_chars を見直してください")
+        count, share = fits(limit, topics, decisions), min(most, max(1, fits(limit * NEW_SHARE, [], [])))
+        chosen = topics
+        if count < share:  # 話題を全部渡すと、新しいできごとがほとんど入らない
+            count = share
+            chosen = choose_topics(new[:count], topics, decisions, limit)
+        source = {"new": [e.id for e in new[:count]], "topics": [e.id for e, _ in chosen], "decisions": _versions(decisions)}
+        if len(chosen) < len(topics):
+            source["left_out"] = len(topics) - len(chosen)
+        return {"generation": generation, "text": link_input(new[:count], chosen, decisions), "input": source}
 
     def link_load(self, settings):
-        """つなぎのたびに渡す、いまある話題の量。候補が増えると増え、設定の上限に達すると、つなぎは止まる。"""
-        topics, limit = _link_topics(*self.state()), settings["max_chars"]
-        chars = len(link_input([], topics, self.ledger.at()))
-        return {"topics": len(topics), "chars": chars, "max_chars": limit, "near_limit": chars >= limit * NEAR_LIMIT}
+        """つなぎで見比べる、いまある話題と登録済みの判断の量（全部渡すとき）。near_limit なら、話題は選んで渡すことがある。"""
+        topics, decisions, limit = _link_topics(*self.state()), self.ledger.at(), settings["max_chars"]
+        chars = len(link_input([], topics, decisions))
+        return {"topics": len(topics), "decisions": len(decisions), "chars": chars, "max_chars": limit, "near_limit": chars > limit * (1 - NEW_SHARE)}
 
     def unlinked(self):
         """まだつないでいないできごと（結ぶ相手が1つも無いときは、つなぐ必要が無い）。"""
@@ -1301,6 +1389,7 @@ class Candidates:
                 usage.setdefault(model, Counter()).update({"calls": 1, **{k: v or 0 for k, v in values.items()}})
         unusable = [{"call": r.call.id, "detail": r.problem} for r in self.readings if r.problem] + self.unusable_links
         untouched = [(r.call.record["input"]["session_id"], u) for r in self.readings for u in r.untouched]
+        left_out = [c.record["input"].get("left_out", 0) for c in self.links if c.ok and c.generation == self.link_generation]
         return {
             "project": self.project, "sessions": total["sessions"],
             "broken_sessions": [{"session_id": s.id, "problems": s.problems[:3]} for s in self.sessions if s.problems],
@@ -1315,6 +1404,8 @@ class Candidates:
             "failed_calls": [{"call": c.id, "error_kind": c.record["error_kind"], "error": c.record["error"]} for c in failing],
             "dropped": [d for r in self.readings for d in r.dropped],
             "untouched": [{"session_id": s, "utterance_id": u} for s, u in untouched],
+            "misdirected": [{"session_id": s, "utterance_id": u, "read": read} for (s, u), read in self.misdirected.items()],
+            "links_left_out": {"calls": sum(map(bool, left_out)), "most": max(left_out, default=0)},
             "dropped_pairs": self.dropped_pairs, "refused_reports": sum(r.refused for r in self.readings),
             "ignored_items": sum(r.ignored for r in self.readings),
         }
@@ -1350,6 +1441,43 @@ def link_input(new, topics, decisions):
         kind = f"{KIND_LABELS[event.kind]}・{EVENT_LABELS[event.event]}"
         lines.append(f"{names[event.id]} {kind} {_local(event.at)} {event.statement}{about}")
     return "\n".join([*lines, f"[[{mark} ここまで]]"]) + "\n"
+
+
+def _grams(text):
+    """続いた2文字の組。文の近さを、言葉の区切りなしに比べるため。"""
+    text = "".join(text.split())
+    return {text[i:i + 2] for i in range(len(text) - 1)}
+
+
+def choose_topics(new, topics, decisions, limit):
+    """上限に入りきらないときに渡す、いまある話題。並びは変えない。選ぶのは文字の近さと新しさだけで、AI は使わない。
+
+    新しいできごとのどれかに文の近いもの（どの話題にもある言葉は軽く見る）を、使える量の NEAR_SHARE まで。残りは、新しいものから。
+    """
+    grams = {e.id: _grams(e.statement) for e in (*new, *(e for e, _ in topics))}
+    weight = {g: math.log(1 + len(grams) / n) for g, n in Counter(g for found in grams.values() for g in found).items()}
+    # 足す順で端数が変わらない fsum を使う（同じ入力なら、いつも同じ話題を選ぶ）
+    size = {k: math.fsum(weight[g] for g in found) for k, found in grams.items()}
+
+    def near(key):
+        return max(math.fsum(weight[g] for g in grams[key] & grams[e.id]) / (math.sqrt(size[key] * size[e.id]) or 1) for e in new)
+    recent = range(len(topics))[::-1]
+    closest = sorted(recent, key=lambda i: near(topics[i][0].id), reverse=True)
+    room = limit - len(link_input(new, [], decisions))
+    while True:
+        chosen, used = set(), 0
+        for order, most in ((closest, room * NEAR_SHARE), (recent, room)):
+            for i in order:
+                chars = len(topics[i][0].statement) + LINE_CHARS
+                if i not in chosen and used + chars > most:
+                    break
+                used += chars * (i not in chosen)
+                chosen.add(i)
+        picked = [topics[i] for i in sorted(chosen)]
+        over = len(link_input(new, picked, decisions)) - limit
+        if over <= 0 or not picked:
+            return picked
+        room -= over  # 1行の長さは見積もりなので、実際に並べて確かめる
 
 
 # --- 実行 ---
@@ -1516,22 +1644,18 @@ def _note_json(note, topic, events, state):
     return found
 
 
-def _stage(topic, said):
+def _stage(topic, said, must):
     """確認の段（STAGES）。登録済みの判断は None。said は、項目自身の発言と、まとめた発言（同じ内容・維持）。
 
+    必ず見る読み取り（must）が1つでも入っていれば①。項目自身の発言でなくても、項目に入っていれば見落とさないようにする。
     まとめた発言の性質は、項目の性質にはしない（別の件かもしれない）が、続く方針が④に隠れないように、段を決めるときには、同じように見る。
     状態は、最初のものを見る。ほかの発言で「取り消し」「却下」「保留」になっても、AI が別の件を結び間違えたのかもしれないので、段は下げない。
     """
-    head = said[0]
-    if head.registered:
+    if said[0].registered:
         return None
-    if head.kind == PURPOSE:
-        return 1 if head.level == "project" and topic.first == DECIDED else 4
-    if topic.first != DECIDED:
-        return 1 if topic.first == PROPOSED else 4
-    if any(e.nature in LASTING for e in said):
-        return 2
-    return 3 if any(e.nature == UNKNOWN or "maybe_lasting" in e.flags for e in said) else 4
+    if must:
+        return 1
+    return _nature_stage(said) if said[0].kind == DECISION and topic.first == DECIDED else 4
 
 
 def topic_json(topic, events, state):
@@ -1546,6 +1670,10 @@ def topic_json(topic, events, state):
     touched = [events[k].at for k in (topic.id, topic.by, *(n["event"] for n in topic.notes)) if k in events]
     # 性質は、項目自身の発言のものだけ。まとめた発言は、別の件かもしれない（人は確かめていない）ので、その性質は並べて示すだけにする
     natures = sorted((e for e in said if e.nature not in (None, UNKNOWN)), key=lambda e: e.order)
+    must = {k: state.must[k] for k in topic.events if k in state.must}
+    # 登録済みの判断に関係する決定（その判断についての案などを受けたものも含める）。食い違うかもしれないが、AI も Python も、どちらが正しいかは決めない
+    settled = not registered and head.kind == DECISION and topic.first == DECIDED
+    related = {k for e in (head, *same) for k in touches(e, events, state, STATE_LABELS.keys() - {DECIDED})} if settled else ()
     return {"id": topic.id, "origin": _origin(head), "kind": head.kind, "statement": head.statement,
             "state": topic.state, "state_label": _state_label(topic, events), "by": topic.by, "linked": topic.linked,
             "at": head.at.isoformat(), "last_at": max(touched).isoformat(),
@@ -1554,7 +1682,8 @@ def topic_json(topic, events, state):
             "natures": [{"event": e.id, "nature": e.nature} for e in natures], "level": head.level,
             "marked": head.marked, "events": topic.events, "notes": [_note_json(n, topic, events, state) for n in topic.notes],
             "about": [k for k, _ in topic.about],
-            "flags": [] if registered else list(dict.fromkeys(f for e in (head, *same) for f in e.flags)), "stage": _stage(topic, said)}
+            "flags": [] if registered else list(dict.fromkeys(f for e in (head, *same) for f in e.flags)), "stage": _stage(topic, said, must),
+            "must": must, "related_registered": sorted(related, key=lambda k: events[k].order)}
 
 
 def _attention(summary):
@@ -1579,6 +1708,8 @@ def _summary_lines(s):
              (len(s["redo_unfinished"]), "読み直しの途中のセッション {} 件（前の読み取りを使っています。" + more + "）"),
              (s["redo_links_unfinished"], "つなぎの読み直しが途中です（前のつなぎを使っています。" + more + "）"),
              (s["failed_links"], "つなぎに失敗したできごと {} 件"), (s["dropped_pairs"], "使えなかったつなぎの組 {} 件"),
+             (s["links_left_out"]["calls"], "つなぎ {} 回で、上限のため、いまある話題の一部（1回に最大 " + str(s["links_left_out"]["most"])
+              + " 件）を渡していません。結ばれていないことは、関係が無いという意味ではありません"),
              (s["refused_reports"], "根拠を確かめられず使わなかった、宛先違いの報告 {} 件")]
     lines += [f"  [確認] {text.format(n)}" for n, text in extra if n]
     lines += [f"  [読めません] セッション {b['session_id']}: {'; '.join(b['problems'])}" for b in s["broken_sessions"]]
@@ -1602,6 +1733,10 @@ def _status_lines(s, book):
         row = book.rows[(u["session_id"], u["utterance_id"])]
         head = _one_line(row.shown)[:40]
         lines.append(f"- [触れられていない発言] {_local(row.moment)}「{head}…」 セッション {row.session_id} 発言 {row.id}")
+    for u in s["misdirected"]:
+        row = book.rows[(u["session_id"], u["utterance_id"])]
+        read = "読み取ったものは、対象外にしています" if u["read"] else "何も読み取っていません"
+        lines.append(f"- [「宛先違い」とされた発言] {_local(row.moment)}「{_one_line(row.shown)[:40]}…」 セッション {row.session_id} 発言 {row.id}：{read}")
     return lines
 
 
@@ -1613,6 +1748,7 @@ def _topic_lines(item, events):
     """一覧の1項目の表示。項目に入った発言も、関係する発言も、件数だけにせず、発言の順に、日時・文・ID を付けて並べる。"""
     def told(label, note):
         event = events[note["event"]]
+        label = "[必ず見る] " * (note["type"] in INSIDE and event.id in item["must"]) + label  # 項目自身でなく、中の発言が必ず見るもののとき
         also = f"（{'・'.join(note['also'])} にもあります）" if note.get("also") else ""
         when = f"  時期「{event.when['quote']}」" if event.when else ""
         return f"  {label}：{_said(event)}{'（AI のつなぎによる）' if note['linked'] else ''}{also}{when}"
@@ -1627,7 +1763,7 @@ def _topic_lines(item, events):
     natures = [n for n, before in zip(item["natures"], [None, *item["natures"]]) if not before or n["nature"] != before["nature"]]
     trail = " → ".join(f"{NATURES[n['nature']]}（{_local(events[n['event']].at)}）" for n in natures)
     if item["origin"] == READING:
-        about = [k for k in item["about"] if events[k].registered]
+        about = dict.fromkeys(k for k in (*item["about"], *item["related_registered"]) if events[k].registered)
         lines = [f"  関係する登録済みの判断：{'・'.join(about)}"] * bool(about) + lines
         title = ("まとめた発言で述べられた方針の性質（この項目の性質にはしていません）" if item["nature"] == UNKNOWN else
                  "[確認] 方針の性質の読み取りが、発言によって違います")
@@ -1638,14 +1774,14 @@ def _topic_lines(item, events):
     return [f"{item['id']}「{item['statement']}」", f"  {standing}{ended}", "  会話の読み取り（AI。人の確認なし）：", *("  " + line for line in lines)]
 
 
-def list_topics(book, as_of=None, states=None):
+def list_topics(book, as_of=None):
     """一覧。(項目のリスト, 会話で触れていない登録済みの判断の件数, ID → できごと)。触れていないものは、項目に入れず件数だけにする。"""
     events, state = book.state(as_of)
     items, untouched = [], 0
     for topic in state.topics.values():
         if events[topic.id].registered and topic.id not in state.near:
             untouched += 1
-        elif states is None or topic.state in states:
+        else:
             history = sorted(state.history(topic.id), key=lambda k: events[k].order)
             items.append({**topic_json(topic, events, state), "history": history})
     order = list(STATE_LABELS)
@@ -1663,20 +1799,55 @@ SECTIONS = (
 )
 
 
-def _list_lines(book, items, untouched, events, as_of, states):
-    every = list_topics(book, as_of)[0] if states else items  # 状態で絞ったときも、変わった後の状態のために出ない項目を、黙って除かない
+def tally(items, events):
+    """必ず見るものと、それに入れていないものの件数。items は、絞り込む前の一覧（無いのか、出していないだけなのかが、いつも分かるように）。"""
+    must = {k for i in items for k in i["must"]}
+    return {"must": len(must), "must_utterances": len({events[k].utterance for k in must}), "loose": len(_loose(items, events)),
+            "related": sum(bool(_related(i)) for i in items),
+            "merged": len({k for i in items if i["origin"] == LEDGER for k in i["events"][1:]} - must),
+            "task_purposes": sum(i["kind"] == PURPOSE and i["stage"] == 4 and i["state"] != MISDIRECTED and START[events[i["id"]].event] == DECIDED
+                                 for i in items),
+            "stages": {n: sum(i["stage"] == n for i in items) for n in STAGES}}
+
+
+def _related(item):
+    """review の「関係する決定」に並べるときの、登録済みの判断。項目自身の発言が必ず見るものなら、そちらに出ているので空。"""
+    return [] if item["id"] in item["must"] else item["related_registered"]
+
+
+def _loose(items, events):
+    """どの登録済みの判断にも結ばれなかった、判断の「変更」「取り消し」「却下」。AI が結び漏れただけかもしれない。{ID: [入っている項目の ID]}。"""
+    places = {}
+    for item in items:
+        for key in item["events"] if item["state"] != MISDIRECTED else ():
+            if events[key].kind == DECISION and events[key].event in ENDING and key not in item["must"]:
+                places.setdefault(key, []).append(item["id"])
+    return places
+
+
+def _tally_lines(counts, misdirected):
+    """必ず見るものに入れなかったものを、件数で示す（絞ったために、無いように見えないように）。"""
+    return [f"必ず見るもの {counts['must_utterances']} 発言（読み取り {counts['must']} 件。引用と理由は review）。次のものは入れていません（消していません）：",
+            f"  登録済みの判断に関係する決定 {counts['related']} 件（食い違うかもしれないもの。review）・"
+            f"登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 {counts['loose']} 件（review）",
+            f"  登録済みの判断の下にまとめた発言 {counts['merged']} 件（list）・個別の作業の目的の決定 {counts['task_purposes']} 件（list）・「宛先違い」とされた発言 {len(misdirected)} 件"
+            f"（status。うち、何も読み取っていないもの {sum(not m['read'] for m in misdirected)} 件）"]
+
+
+def _list_lines(summary, items, every, untouched, events, as_of, states):
+    """items: 示す項目。every: 状態で絞り込む前の全部（変わった後の状態のために出ない項目も、件数では黙って除かない）。"""
     moved = sum(bool(i["by"]) and i["stage"] in (1, 2, 3) for i in every)
-    lines = [NOT_REVIEWED, *_summary_lines(book.summary()), "一覧に無いことは、決まっていないことを意味しません",
+    lines = [NOT_REVIEWED, *_summary_lines(summary), "一覧に無いことは、決まっていないことを意味しません", *_tally_lines(tally(every, events), summary["misdirected"]),
              f"「{ORIGIN_LABELS[READING]}」は、すべて{UNREVIEWED}です。判断の見出しは方針の性質、[ ] は会話での状態です。どちらも、人が承認したかどうかは表しません",
              "1つの項目にまとめた発言は、AI が「同じ内容」「維持」などと読んだものか、同じ文の再送です。人が同じ件だと確かめたものではありません",
              "登録済みの判断の状態は、判断のログのものです。会話の読み取りでは変わりません",
              "①〜④は確認の段（どれから確かめるかの案）です。正しいか、承認したかは表しません：" + "／".join(
                  f"{title} {sum(i['stage'] == n for i in items)} 件" for n, title in STAGES.items()),
              "ほかの発言で「取り消し」「却下」「保留」になった項目は、段を下げません（AI が別の件を結び間違えたかもしれないため）："
-             f"①〜③に {moved} 件{'（絞り込みで出していないものを含む）' * bool(states)}。はじめからそう読まれた項目は④です"]
+             f"①〜③に {moved} 件{'（絞り込みで出していないものを含む）' * bool(states)}。はじめからそう読まれた項目は、必ず見るものでなければ④です"]
     if as_of:
         lines.append(f"{_local(as_of)} の時点（いまの読み取りで見た、その時点の状態。読み直すと変わることがあります）")
-    lines.append("当初の目的：未登録（会話からは決められません。ログで最初に見つかった目的を、代わりに使わないでください）")
+    lines.append(NO_INITIAL_PURPOSE)
     lines.append(f"会話で触れていない登録済みの判断 {untouched} 件" + (f"／絞り込み：{'・'.join(STATE_LABELS[s] for s in states)}" if states else ""))
     rest = list(items)
     for title, belongs in SECTIONS:
@@ -1689,6 +1860,86 @@ def _list_lines(book, items, untouched, events, as_of, states):
                       + (f"{'・' if counts else ''}発言元の記録なし {unmarked}" if unmarked else "") + "）"]
             lines += [line for item in group for line in _topic_lines(item, events)]
     return lines
+
+
+def review(book):
+    """人が確かめるときに見るもの。読むだけで、JSON にできる形で返す（見せる画面が変わっても、同じものを使えるように）。
+
+    must: 必ず見る読み取り。発言ごとにまとめ、発言の順に並べる。
+    related: 登録済みの判断ごとに、それに関係する決定。食い違うかもしれないもので、どちらも残してあり、どちらが正しいかは決めていない。
+    loose: どの登録済みの判断にも結ばれなかった「変更」「取り消し」「却下」。
+    """
+    items, _, events = list_topics(book)
+    by_id, groups, about = {i["id"]: i for i in items}, {}, {}
+    said = Counter(e.utterance for e in events.values() if not e.registered)
+    for item in items:
+        for key, found in item["must"].items():
+            groups.setdefault(events[key].utterance, {}).setdefault(key, {"id": key, **found, "topics": []})["topics"].append(item["id"])
+        for key in _related(item):
+            about.setdefault(key, []).append(item["id"])
+
+    def in_order(keys):
+        return sorted(keys, key=lambda k: events[k].order)
+    must = []
+    for utterance in sorted(groups):
+        found = [groups[utterance][k] for k in in_order(groups[utterance])]
+        event = events[found[0]["id"]]
+        must.append({"session_id": event.session_id, "utterance_id": event.utterance_id, "at": event.at.isoformat(),
+                     "other_readings": said[utterance] - len(found), "readings": found})
+    related = [{"registered": k, "topics": in_order(about[k])} for k in in_order(about)]
+    places = _loose(items, events)
+    loose = [{"id": k, "topics": places[k]} for k in in_order(places)]
+    shown = {k for m in must for r in m["readings"] for k in (*r["topics"], *r["registered"])}
+    shown |= {k for r in related for k in (r["registered"], *r["topics"])} | {k for r in loose for k in r["topics"]}
+    used = {k for i in shown for k in (*by_id[i]["events"], *by_id[i]["about"], *(n["event"] for n in by_id[i]["notes"]))}
+    data = {"notice": NOT_REVIEWED, "initial_purpose": None, "summary": book.summary(), "counts": tally(items, events),
+            "must": must, "related": related, "loose": loose,
+            "topics": [by_id[k] for k in in_order(shown)], "events": [event_json(events[k]) for k in in_order(used)]}
+    return data, events
+
+
+def _source_lines(event):
+    """読み取りの元。原文と AI の案は、引用のある行の全体を示す（前後の否定や条件が落ちないように）。"""
+    lines = [f"{title}：「{line}」" for title, quotes in (("原文", event.evidence), ("AI の案", event.ai), ("「宛先違い」と読んだ所", [event.misdirected]))
+             for line in dict.fromkeys(_one_line(q["line"]) for q in quotes if q)]
+    lines += [f"{title}：「{_one_line(q['quote'])}」" for title, q in (("述べた理由", event.reason), ("時期", event.when)) if q]
+    if event.nature:
+        lines.append(f"方針の性質：{NATURES[event.nature]}" + (f"（根拠「{_one_line(event.nature_basis['quote'])}」）" if event.nature_basis else ""))
+    return ["  " + line for line in lines]
+
+
+def _review_lines(data, events):
+    topics, counts = {t["id"]: t for t in data["topics"]}, data["counts"]
+
+    def told(key, places, *why):
+        """1つの読み取り。項目自身の発言なら、一覧と同じ形（中にまとめた発言と、その後の発言つき）。ほかの項目に入った発言なら、どこに入っているかを示す。"""
+        event = events[key]
+        head, *rest = _topic_lines(topics[key], events) if key in places else [
+            f"- [{UNREVIEWED}] {EVENT_LABELS[event.event]} {_said(event)}",
+            *(f"  AI が、{k}「{topics[k]['statement']}」の中にまとめています（人は未確認）" for k in places), *(f"  [印] {FLAG_LABELS[f]}" for f in event.flags)]
+        return [head, *why, *_source_lines(event), *rest]
+    lines = [data["notice"], *_summary_lines(data["summary"]), *_tally_lines(counts, data["summary"]["misdirected"]), NO_INITIAL_PURPOSE,
+             "", f"## 必ず見るもの {counts['must_utterances']} 発言（読み取り {counts['must']} 件）"]
+    for number, said in enumerate(data["must"], start=1):
+        others = f"（ほかの読み取り {said['other_readings']} 件は list）" if said["other_readings"] else ""
+        lines += ["", f"{number}. {_local(datetime.fromisoformat(said['at']))} の発言{others}"]
+        for reading in said["readings"]:
+            why = "、".join(MUST_LABELS[w].format(EVENT_LABELS[events[reading["id"]].event]) for w in reading["why"])
+            known = [f"  登録済みの判断 {k}（{topics[k]['state_label']}）：「{topics[k]['statement']}」" for k in reading["registered"]]
+            lines += told(reading["id"], reading["topics"], f"  見る理由：{why}", *known)
+    lines += ["", f"## 登録済みの判断に関係する決定 {counts['related']} 件",
+              "食い違うかもしれないものです。どちらも残しています。どちらが正しいかは、決めていません。登録済みの判断は変わっていません"]
+    seen = set()
+    for group in data["related"]:
+        known = topics[group["registered"]]
+        lines += ["", f"{known['id']}（{known['state_label']}）「{known['statement']}」"]
+        for key in group["topics"]:
+            lines += [_topic_lines(topics[key], events)[0], *(["  （原文は、上にあります）"] if key in seen else _source_lines(events[key]))]
+            seen.add(key)
+    lines += ["", f"## 登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 {counts['loose']} 件",
+              "登録済みの判断のことなのに、AI が結び漏れたものが混ざっているかもしれません", *(line for r in data["loose"] for line in told(r["id"], r["topics"]))]
+    rest = "／".join(f"{STAGES[n]} {counts['stages'][n]} 件" for n in (2, 3, 4))
+    return lines + ["", f"そのほかは、確かめなくても、未確認のまま残ります（list）：{rest}"]
 
 
 def find_event(book, name):
@@ -1829,9 +2080,11 @@ def _moment(text):
 
 
 def _load_line(load):
-    """つなぎに渡す量が、設定の上限のどれくらいか。"""
-    size = f"つなぎのたびに渡す話題 {load['topics']} 件・{load['chars']} 文字（上限 {load['max_chars']} 文字の {load['chars'] * 100 // load['max_chars']}%）"
-    return f"[確認] {size}。上限に達すると、つなぎは止まります（省略はしません）" if load["near_limit"] else size
+    """つなぎで見比べるものを全部渡すと、設定の上限のどれくらいになるか。"""
+    size = (f"つなぎで見比べるもの：話題 {load['topics']} 件と登録済みの判断 {load['decisions']} 件で {load['chars']} 文字"
+            f"（1回の上限 {load['max_chars']} 文字の {load['chars'] * 100 // load['max_chars']}%）")
+    chosen = "入りきらないときは、話題を選んで渡します（新しいできごとに近いものと、新しいもの。登録済みの判断は、いつも全部渡します）"
+    return f"[確認] {size}。{chosen}" if load["near_limit"] else size
 
 
 def _plan(book, config, args, out):
@@ -1908,12 +2161,16 @@ def _command(args, out, ask):
         lines, code = _status_lines(data, book), _attention(data)
     elif args.command == "list":
         as_of = _moment(args.as_of) if args.as_of else None
-        items, untouched, events = list_topics(book, as_of, args.state)
-        summary = book.summary()
+        every, untouched, events = list_topics(book, as_of)
+        items, summary = [i for i in every if not args.state or i["state"] in args.state], book.summary()
         data = {"notice": NOT_REVIEWED, "as_of": as_of and as_of.isoformat(), "initial_purpose": None, "summary": summary,
+                "counts": tally(every, events),
                 "untouched_registered": untouched, "topics": items,
                 "events": [event_json(e) for e in sorted(events.values(), key=lambda e: e.order) if as_of is None or e.at <= as_of]}
-        lines, code = _list_lines(book, items, untouched, events, as_of, args.state), _attention(summary)
+        lines, code = _list_lines(summary, items, every, untouched, events, as_of, args.state), _attention(summary)
+    elif args.command == "review":
+        data, events = review(book)
+        lines, code = _review_lines(data, events), _attention(data["summary"])
     else:
         data = verify(book)
         lines = [f"呼び出しの記録 {data['calls']} 件・書きかけの一時ファイル {data['temporary_files']} 件・不整合 {len(data['errors'])} 件"]
@@ -1961,7 +2218,8 @@ def main(argv=None, out=None, ask=ask_model):
         else:
             command.add_argument("--apply", action="store_true", help="実際に AI を呼ぶ")
             command.add_argument("--max-calls", type=_count, help="この実行で AI を呼ぶ回数の上限（必須）")
-    for name, text in (("status", "処理の進み具合と、落とした項目"), ("list", "話題の一覧"), ("show", "1件の経緯・引用・以前の認識"), ("verify", "保存した記録を点検する")):
+    for name, text in (("review", "人が必ず見るものと、登録済みの判断に関係する決定（引用つき。何も書かない）"), ("status", "処理の進み具合と、落とした項目"),
+                       ("list", "話題の一覧"), ("show", "1件の経緯・引用・以前の認識"), ("verify", "保存した記録を点検する")):
         command = commands.add_parser(name, help=text)
         command.add_argument("--json", action="store_true")
         if name == "show":

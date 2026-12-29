@@ -779,13 +779,16 @@ def test_the_stage_tells_what_to_confirm_first():
     assert staged((ev("a", 1, "decide"), "task_only", "maybe_lasting"), (ev("b", 1, "raise"), "task_only", "maybe_lasting")) == {"a": 3, "b": 4}
     for nature, expected in (("durable", 2), ("task_only", 4)):  # ほかの印では、段は変わらない
         assert staged((ev("a", 1, "decide"), nature, *(f for f in cand.FLAG_LABELS if f != "maybe_lasting"))) == {"a": expected}
-    for event, start in cand.START.items():
-        assert staged((ev("p", 1, event, kind="purpose"), None), (ev("q", 1, event, kind="purpose"), None)) == {"p": 1 if start == D else 4, "q": 4}
+    for event in cand.START:
+        expected = 4 if event in ("raise", "defer", "unclear") else 1
+        assert staged((ev("p", 1, event, kind="purpose"), None), (ev("q", 1, event, kind="purpose"), None)) == {"p": expected, "q": 4}
     registered = ev("d1", 1, "decide", log="active")
-    for event in ("change", "withdraw"):
+    for event in ("change", "withdraw", "decline"):
         for nature in cand.NATURES:
             assert staged((registered, None), (ev("b", 2, event, ["d1"]), nature)) == {"d1": None, "b": 1}
-    assert staged((ev("a", 1, "decide", wrong=2), "durable")) == {"a": 4}
+    for nature, expected in (("durable", 1), ("unknown", 1), ("task_only", 4)):  # 宛先違いとされた、続く方針の決定は、見落とさない
+        assert staged((ev("a", 1, "decide", wrong=2), nature)) == {"a": expected}
+    assert staged((ev("a", 1, "raise", wrong=2), "durable")) == {"a": 4}
 
 
 def test_the_stage_also_looks_at_what_was_joined():
@@ -822,7 +825,8 @@ def test_a_later_withdrawal_refusal_or_delay_never_lowers_the_stage():
 
 
 def test_a_message_about_several_matters_never_hides_an_item():
-    """取り消し・却下・保留をいくつも述べた発言が、どの項目に結ばれても、前からある項目は消えず、段も下がらず、何で変わったかが残る。登録済みの判断は変わらない。"""
+    """取り消し・却下・保留をいくつも述べた発言が、どの項目に結ばれても、前からある項目は消えず、段も下がらず、何で変わったかが残る。登録済みの判断は変わらない。
+    段が上がるのは、登録済みの判断にも結ばれた取り消し・却下が、その項目に入ったときだけ（①になる）。"""
     changed = Counter()
     for seed in range(800):
         rng, events = random.Random(seed), []
@@ -841,7 +845,9 @@ def test_a_message_about_several_matters_never_hides_an_item():
         assert all(state.places(e.id) for e in later)  # 述べたことも、黙って消えない
         for key, was in old.items():
             now = new[key]
-            assert all(now[name] == was[name] for name in ("stage", "statement", "at", "nature", "level", "flags"))
+            assert all(now[name] == was[name] for name in ("statement", "at", "nature", "level", "flags")) and was["must"].items() <= now["must"].items()
+            raised = now["stage"] == 1 and any(by_id[k].utterance == later[0].utterance for k in now["must"])
+            assert now["stage"] == was["stage"] or (raised and was["stage"] is not None)
             if (now["state"], now["by"]) != (was["state"], was["by"]):
                 cause = next(n for n in now["notes"] if n["event"] == now["by"] and n["type"] in cand.ACTS)
                 assert was["origin"] == cand.READING and (cause["type"], cause["linked"], now["linked"]) == (by_id[now["by"]].event, True, True)
@@ -1357,6 +1363,294 @@ def test_what_ended_in_the_log_is_shown_as_the_log_says(place):
     assert "登録済みの判断 d002 についての発言" in place.cli("show", place.json("list")["topics"][0]["events"][1])[1]
 
 
+# --- 必ず見るもの（まとめた後の項目からではなく、1つ1つの読み取りから直接に決める） ---
+
+
+def goal(key, day, event, level, **options):
+    return replace(ev(key, day, event, kind="purpose", **options), level=level)
+
+
+D1, D2 = ev("d1", 1, "decide", log="active"), ev("d2", 1.1, "decide", log="active")
+B = {"b": (["registered"], ["d1"])}
+TOLD = ("decide", "change", "affirm", "withdraw", "decline")  # 目的について、決めたこと。検討・保留・不明は入れない
+
+
+@pytest.mark.parametrize("events, must", [
+    *(pytest.param([D1, ev("b", 3, event, **how)], B, id=f"{event}-{'-'.join(how)}")
+      for event, how in product(("change", "withdraw", "decline"), ({"follows": ["d1"]}, {"same": ["d1"]}, {"follows": ["d1"], "linked": True}))),
+    *(pytest.param([D1, ev("a", 2, "affirm", ["d1"]), ev("b", 3, event, ["a"])], B, id=f"維持を通した{event}") for event in ("change", "withdraw", "decline")),
+    *(pytest.param([D1, ev("a", 2, event, ["d1"]), ev("b", 3, "change", ["a"])], {**B, "a": B["b"]} if event in ("change", "decline") else B,
+                   id=f"{event}を受けた変更") for event in ("raise", "defer", "unclear", "change", "decline")),
+    pytest.param([D1, ev("a", 2, "decide", ["d1"]), ev("b", 3, "change", ["a"])], B, id="関係する決定を受けた変更"),
+    pytest.param([D1, ev("a", 2, "raise", ["d1"]), ev("c", 2.5, "defer", ["a"]), ev("b", 3, "change", ["c"])], B, id="保留にした案を受けた変更"),
+    pytest.param([D1, ev("a", 2, "raise"), ev("c", 2.5, "defer", ["a", "d1"]), ev("b", 3, "change", ["c"])], B, id="判断も並べた保留を受けた変更"),
+    pytest.param([D1, D2, ev("a", 2, "affirm", ["d1", "d2"]), ev("b", 3, "change", ["a"])], {"b": (["registered"], ["d1", "d2"])}, id="どの判断のことか決められない"),
+    pytest.param([D1, ev("b", 3, "change", ["d1"], marked=False)], B, id="発言元の記録が無い"),
+    pytest.param([replace(D1, registered={"status": "pending"}, event="raise"), ev("b", 3, "withdraw", ["d1"])], B, id="確認待ちの判断"),
+    # 必ず見るものに入れないもの
+    pytest.param([D1, *(ev(event, 2 + n, event, ["d1"]) for n, event in enumerate(("decide", "affirm", "raise", "defer", "unclear")))], {}, id="変える発言ではない"),
+    pytest.param([D1, ev("a", 2, "decide", same=["d1"])], {}, id="同じ内容の決定"),
+    pytest.param([D1, ev("a", 2, "raise", ["d1"]), ev("b", 3, "withdraw", ["a"])], {}, id="案だけの取り消し"),
+    pytest.param([D1, ev("a", 2, "raise", ["d1"]), ev("b", 3, "decline", ["a"])], {}, id="案だけの却下"),
+    pytest.param([D1, ev("a", 2, "decide", ["d1"]), ev("c", 3, "decide", ["a"]), ev("b", 4, "change", ["c"])], {}, id="関係の先の関係は、たどらない"),
+    pytest.param([D1, ev("a", 2, "raise"), ev("b", 3, "change", ["a"]), ev("c", 4, "defer", ["a", "d1"])], {}, id="後の発言が並べただけ"),
+    pytest.param([D1, ev("a", 2, "raise"), ev("b", 3, "change", ["a"]), ev("c", 4, "raise", ["d1"], same=["a"])], {}, id="後の発言が、案を判断に結んだだけ"),
+    pytest.param([ev("b", 0.5, "change"), replace(D1, same=[("b", True)], follows=[("b", True)])], {}, id="登録より前の変更"),
+    # 全体の目的
+    *(pytest.param([goal("p", 2, event, level)], {"p": (["purpose"], [])} if event in TOLD and level != "task" else {}, id=f"目的-{level}-{event}")
+      for event, level in product(cand.EVENT_LABELS, ("project", "task", None))),
+    pytest.param([goal("q", 1, "decide", "task"), goal("p", 2, "decide", "project", same=["q"]), goal("r", 3, "withdraw", "project", follows=["q"])],
+                 {"p": (["purpose"], []), "r": (["purpose"], [])}, id="個別の作業の目的に入った、全体の目的"),
+    pytest.param([D1, goal("p", 2, "change", "task", follows=["d1"])], {"p": (["registered"], ["d1"])}, id="目的と読まれた、判断の変更"),
+    # 宛先違い。間違いかもしれないので、報告が無かったものとして決める
+    pytest.param([D1, ev("b", 2, "change", ["d1"], wrong=3)], {"b": (["misdirected", "registered"], ["d1"])}, id="宛先違いの変更"),
+    pytest.param([D1, ev("a", 2, "affirm", ["d1"], wrong=4), ev("b", 3, "change", ["a"])], B, id="宛先違いの維持を受けた変更"),
+    pytest.param([goal("p", 2, "affirm", "project", wrong=3), goal("q", 2, "decide", "task", wrong=3)], {"p": (["misdirected", "purpose"], [])}, id="宛先違いの目的"),
+])
+def test_what_must_be_seen(events, must):
+    assert {k: (m["why"], m["registered"]) for k, m in compute(events).must.items()} == must
+
+
+@pytest.mark.parametrize("nature, flags, event, shown", [
+    ("durable", [], "decide", True), ("interim", [], "affirm", True), ("technology", [], "change", True), ("unknown", [], "decide", True),
+    ("task_only", ["maybe_lasting"], "decide", True), ("task_only", ["maybe_open"], "decide", False), ("durable", [], "raise", False),
+    ("durable", [], "decline", False)])
+def test_a_lasting_decision_set_aside_as_misdirected_must_be_seen(nature, flags, event, shown):
+    event = replace(ev("a", 1, event, wrong=3), nature=nature, flags=flags)
+    assert compute([event]).must == ({"a": {"why": ["misdirected"], "registered": []}} if shown else {})
+    assert compute([event], as_of=BASE + timedelta(days=2)).must == {} == compute([replace(event, misdirected=None)]).must  # 報告の前は、ふつうの決定
+
+
+def test_what_must_be_seen_is_never_lost():
+    """でたらめな関係でも、前の決め方（項目の、はじめの状態）で①だったものは、①のまま。①以外の段は変わらない。
+    必ず見る読み取りは、後の発言や、宛先違いの報告があっても、外れない。登録済みの判断を直接に受けた変更・取り消し・却下は、残らず入る。"""
+    seen = Counter()
+    for seed in range(500):
+        rng, events = random.Random(seed), []
+        for n in range(rng.randint(3, 12)):
+            some, registered = [e.id for e in events], n < 2 and rng.random() < 0.7
+            made = ev(f"e{n:02d}", n // 2, "decide" if registered else rng.choice(list(cand.EVENT_LABELS)),
+                      rng.sample(some, min(n, rng.randint(0, 2)) * (not registered)), rng.sample(some, min(n, rng.randint(0, 1)) * (not registered)),
+                      kind="decision" if registered or rng.random() < 0.7 else "purpose",
+                      said=f"u{n // 2}", marked=rng.random() < 0.9, log="active" if registered else None)
+            events.append(replace(made, nature=None if registered or made.kind == "purpose" else rng.choice(list(cand.NATURES)),
+                                  level=rng.choice(("project", "task")) if made.kind == "purpose" else None))
+        by_id = {e.id: e for e in events}
+        state, first = cand.compute(events), cand.compute(events[:len(events) // 2])
+        for key, topic in state.topics.items():
+            head, item = by_id[key], cand.topic_json(topic, by_id, state)
+            said = [head, *(by_id[n["event"]] for n in topic.notes if n["type"] in ("same", "affirm"))]
+            before = (None if head.registered else (1 if head.level == "project" and topic.first == D else 4) if head.kind == "purpose" else
+                      1 if topic.first == P else 4 if topic.first != D else 2 if any(e.nature in cand.LASTING for e in said) else
+                      3 if any(e.nature == "unknown" for e in said) else 4)
+            assert item["stage"] == (before if head.registered or not item["must"] else 1) and (before != 1 or item["must"]), seed
+            seen[before, item["stage"]] += 1
+        for e in events:
+            direct = {k for k, _ in (*e.follows, *e.same) if by_id[k].registered}
+            if direct and e.event in ("change", "withdraw", "decline"):
+                assert "registered" in state.must[e.id]["why"] and direct <= set(state.must[e.id]["registered"])
+        wrong = [replace(e, misdirected={"at": e.at}) if not e.registered and rng.random() < 0.4 else e for e in events]
+        after = cand.compute(wrong).must
+        assert first.must.items() <= state.must.items() and all(after[k]["registered"] == m["registered"] and after[k]["why"][-1] == m["why"][-1]
+                                                                 for k, m in state.must.items()), seed
+    assert min(seen[key] for key in ((1, 1), (2, 1), (3, 1), (4, 1), (2, 2), (3, 3), (4, 4), (None, None))) > 5, seen
+
+
+def shown_in_review(place):
+    """review の JSON。画面に出すのに要るものが揃っていて、文字の表示にも、同じ読み取りが、引用と理由つきで出ていることを確かめる。"""
+    data, text = place.json("review"), place.cli("review")[1]
+    topics, events = {t["id"]: t for t in data["topics"]}, {e["id"]: e for e in data["events"]}
+    must = [r for m in data["must"] for r in m["readings"]]
+    for reading in (*must, *({"id": k, "topics": [k], "registered": [r["registered"]]} for r in data["related"] for k in r["topics"]),
+                    *({**r, "registered": []} for r in data["loose"])):
+        event = events[reading["id"]]
+        assert all(event["id"] in topics[k]["events"] for k in reading["topics"]) and all(topics[k]["registered"] for k in reading["registered"])
+        assert f"「{event['statement']}」 {event['id']}\n" in text and all(f"  原文：「{q['line']}」\n" in text for q in event["evidence"])
+        assert all(topics[k]["statement"] in text for k in reading["registered"])
+    assert {n["event"] for t in topics.values() for n in t["notes"]} | {k for t in topics.values() for k in t["events"]} <= events.keys()
+    listed = place.json("list")
+    assert data["counts"] == listed["counts"] == place.json("list", "--state", "保留")["counts"]
+    assert (data["counts"]["must"], data["counts"]["must_utterances"]) == (len(must), len(data["must"]))
+    assert {k for t in listed["topics"] for k in t["must"]} == {r["id"] for r in must}
+    assert (data["counts"]["related"], data["counts"]["loose"]) == (len({k for r in data["related"] for k in r["topics"]}), len(data["loose"]))
+    line = f"\n必ず見るもの {len(data['must'])} 発言（読み取り {len(must)} 件。引用と理由は review）。次のものは入れていません（消していません）：\n"
+    assert all(line in place.cli(*args)[1] for args in (("list",), ("list", "--state", "保留"), ("review",)))
+    return data
+
+
+KEEP, PLAN, CHANGE, STOP, REFUSE = ("保存期間はこのまま続けます", "保存期間を延ばす案を検討してください", "保存期間は90日に変えます", "保存期間の決まりはやめます",
+                                    "保存期間という考え方は採りません")
+
+
+@pytest.mark.parametrize("reads, links, event", [
+    pytest.param({CHANGE: [{"event": "change"}]}, [(CHANGE, "30日とする", "same")], "変更", id="変更が、同じ内容とされた"),
+    pytest.param({STOP: [{"event": "withdraw"}]}, [(STOP, "30日とする", "same")], "取り消し", id="取り消しが、同じ内容とされた"),
+    pytest.param({REFUSE: [{"event": "decline"}]}, [(REFUSE, "30日とする", "same")], "却下", id="却下が、同じ内容とされた"),
+    pytest.param({REFUSE: [{"event": "decline"}]}, [(REFUSE, "30日とする", "related")], "却下", id="却下が、関係ありとされた"),
+    pytest.param({KEEP: [{"event": "affirm", "follows": ["d001"]}], CHANGE: [{"event": "change", "follows": [KEEP]}]}, [], "変更", id="変更が、維持を受けたとされた"),
+    pytest.param({PLAN: [{"event": "raise", "follows": ["d001"]}], CHANGE: [{"event": "change", "follows": [PLAN]}]}, [], "変更", id="変更が、案を受けたとされた"),
+])
+def test_a_change_of_a_registered_decision_is_seen_however_it_was_linked(place, reads, links, event):
+    place.decide("保存期間は30日とする。")
+    talk = Talk()
+    for word in reads:
+        talk.turn(word)
+    place.load(talk)
+    before = tree(place.folder / "memory")
+    place.run(Reader(reads, links))
+    data, word = shown_in_review(place), list(reads)[-1]
+    (said,), text = data["must"], place.cli("review")[1]
+    reading, = said["readings"]
+    assert (reading["why"], reading["registered"]) == (["registered"], ["d001"]) and said["at"][:10] == "2026-12-18" and said["other_readings"] == 0
+    assert data["related"] == data["loose"] == [] and data["counts"]["related"] == data["counts"]["loose"] == 0  # 必ず見るものを、ほかの欄で二重に数えない
+    assert data["counts"]["merged"] == (KEEP in reads)
+    assert next(e for e in data["events"] if e["id"] == reading["id"])["statement"] == word
+    assert f"  見る理由：登録済みの判断への「{event}」と読まれた\n  登録済みの判断 d001（有効）：「保存期間は30日とする。」\n  原文：「{word}」\n" in text
+    marks = [line for line in place.cli("list")[1].split("\n") if reading["id"] in line and ("①" in line or "[必ず見る]" in line)]
+    assert len(marks) == 1 and ("①" in marks[0]) == (reading["topics"] == [reading["id"]])  # ほかの項目の中にあるときは、その行に印が付く
+    if reading["topics"] != [reading["id"]]:
+        assert "  AI が、d001「保存期間は30日とする。」の中にまとめています（人は未確認）\n" in text
+    assert dm.load_state(place.decisions)["decisions"]["d001"]["status"] == "active" and tree(place.folder / "memory") == before
+    assert place.json("list", "--as-of", "2026-12-17")["counts"]["must"] == 0
+
+
+def test_a_goal_of_the_project_is_seen_wherever_it_was_joined(place):
+    """個別の作業の目的に「言い直し」としてまとめられても、全体の目的を決めたことは、必ず見るものに出る。"""
+    task, whole = "この資料の目的は迷わず使えるようにすることです", "全体の目的は誰でも迷わず使えるようにすることです"
+    first, second = Talk(), Talk(S2, "2026-12-19T00:00")
+    first.turn(task)
+    second.turn(whole)
+    place.load(first, second).run(Reader({task: [{"kind": "purpose", "level": "task"}], whole: [{"kind": "purpose", "level": "project"}]}, [(whole, task, "same")]))
+    data, listed = shown_in_review(place), place.json("list")
+    item, = listed["topics"]
+    assert (item["statement"], item["level"], item["stage"]) == (task, "task", 1) and data["counts"]["task_purposes"] == 0
+    assert [(m["other_readings"], [r["topics"] for r in m["readings"]]) for m in data["must"]] == [(0, [[item["id"]]])]
+    assert re.search(rf"\n- \[決定・未確認\] ① .+「{task}」 .+\n  \[必ず見る\] AI が同じ内容とした決定（人は未確認）：.+「{whole}」", place.cli("list")[1])
+    assert re.search(rf"\n- \[未確認\] 決定 .+「{whole}」 .+\n  見る理由：プロジェクト全体の目的の「決定」と読まれた\n  原文：「{whole}」\n"
+                     rf"  AI が、{item['id']}「{task}」の中にまとめています（人は未確認）\n", place.cli("review")[1])
+
+
+def test_messages_set_aside_as_misdirected_are_counted_and_their_decisions_are_shown(place):
+    rule, work, late = "記録は消さないことを原則とします", "この作業では図を2つだけ作ります", "さきほどの2つは、別のプロジェクト宛てでした"
+    talk = Talk()
+    for word in (rule, work, late):
+        talk.turn(word)
+    place.load(talk).run(Reader({rule: [{"nature": "durable"}], work: [{"nature": "task_only"}]}, misdirected=[(rule, late), (work, late)]))
+    data, text = shown_in_review(place), place.cli("review")[1]
+    (said,) = data["must"]
+    assert [(r["why"], r["registered"]) for r in said["readings"]] == [(["misdirected"], [])] and f"  「宛先違い」と読んだ所：「{late}」\n" in text
+    assert "見る理由：「宛先違い」とされ、対象外になっている。宛先違いが誤りなら、この「決定」を取りこぼす\n" in text
+    assert place.states() == {rule: M, work: M} and {t["statement"]: t["stage"] for t in place.json("list")["topics"]} == {rule: 1, work: 4}
+    told = "・「宛先違い」とされた発言 2 件（status。うち、何も読み取っていないもの 0 件）\n"
+    assert all(told in place.cli(name)[1] for name in ("list", "review"))
+    assert place.cli("status")[1].count("- [「宛先違い」とされた発言] ") == place.cli("status")[1].count("：読み取ったものは、対象外にしています") == 2
+
+
+def test_a_misdirected_message_from_which_nothing_was_read_is_counted(place):
+    """AI が「宛先違い」として何も書き出さなかった発言は、候補にならない。それでも、無かったことにはしない。"""
+    talk = Talk()
+    talk.turn("記録は消さないことを原則とします")
+    talk.turn("保存期間は90日にします")
+    place.load(talk).run(says({"items": [item(n=3)], "skipped": [{"n": 1, "why": "misdirected"}, {"n": 3, "why": "misdirected"}, {"n": 99, "why": "misdirected"}]}))
+    assert place.json("status")["misdirected"] == [{"session_id": S1, "utterance_id": "u001", "read": False}]  # 読み取りのある発言は、数えない
+    assert all("・「宛先違い」とされた発言 1 件（status。うち、何も読み取っていないもの 1 件）\n" in place.cli(name)[1] for name in ("list", "review"))
+    assert re.search(r"\n- \[「宛先違い」とされた発言\] .+「記録は消さないことを原則とします…」 セッション .+ 発言 u001：何も読み取っていません\n", place.cli("status")[1])
+
+
+def test_a_decision_that_may_conflict_is_neither_resolved_nor_hidden(place):
+    """登録済みの判断に関係する決定は、必ず見るものには入れないが、両方を残し、登録済みの判断ごとに並べて示す。その作業限りと読まれたものも含める。"""
+    place.decide("保存期間は30日とする。")
+    place.decide("色は赤とする。", number=2)
+    words = {"保存期間は90日にします": [{"nature": "durable", "follows": ["d001"]}], "この作業では保存期間を10日とみなします": [{"nature": "task_only", "follows": ["d001"]}],
+             "期間も色も新しい案どおりにします": [{"follows": ["d001", "d002"]}], "色を青にする案を検討してください": [{"event": "raise", "follows": ["d002"]}],
+             "色はその案で決めました": [{"follows": ["色を青にする案を検討してください"]}], "見出しは左に寄せます": [{}],
+             "90日の数え方は、受け取った日からとします": [{"follows": ["保存期間は90日にします"]}]}
+    talk = Talk()
+    for word in words:
+        talk.turn(word)
+    place.load(talk)
+    before = tree(place.folder / "memory")
+    place.run(Reader(words))
+    data, text, listed = shown_in_review(place), place.cli("review")[1], place.cli("list")[1]
+    names = {e["id"]: e["statement"] for e in data["events"]}
+    long, short, both, plan, blue, other, detail = words
+    assert data["must"] == [] and {r["registered"]: [names[k] for k in r["topics"]] for r in data["related"]} == {"d001": [long, short, both], "d002": [both, blue]}
+    assert {t["statement"]: (t["stage"], t["state"], t["by"], t["related_registered"]) for t in place.json("list")["topics"] if not t["registered"]} == {
+        long: (2, D, None, ["d001"]), short: (4, D, None, ["d001"]), both: (3, D, None, ["d001", "d002"]), plan: (4, O, None, []), blue: (3, D, None, ["d002"]),
+        other: (3, D, None, []), detail: (3, D, None, [])}  # 関係する決定を受けただけの決定は、そこからたどれるので、並べない
+    assert "登録済みの判断に関係する決定 4 件（食い違うかもしれないもの。review）" in listed and "\n## 登録済みの判断に関係する決定 4 件\n食い違うかもしれないものです。どちらも残しています。" in text
+    assert re.search(rf"\nd001（有効）「保存期間は30日とする。」\n- \[決定・未確認\] ② .+「{long}」 .+\n  原文：「{long}」\n  方針の性質：恒久的な設計方針（根拠「{long}」）\n"
+                     rf"- \[決定・未確認\] ④ .+「{short}」", text)
+    assert re.search(rf"\nd002（有効）「色は赤とする。」\n- .+「{both}」 .+\n  （原文は、上にあります）\n- .+「{blue}」 .+\n  原文：", text)
+    assert re.search(rf"\n- .+「{blue}」 .+\n  関係する登録済みの判断：d002\n", listed)  # 案を通しただけの関係も、一覧から分かる
+    assert all(t["state_label"] == "有効" for t in place.json("list")["topics"] if t["registered"]) and tree(place.folder / "memory") == before
+
+
+def test_a_related_decision_stays_listed_when_a_change_is_joined_to_it(place):
+    """関係する決定の中に、必ず見るものがまとめられて、項目が①になっても、関係する決定としても並ぶ。"""
+    place.decide("保存期間は30日とする。")
+    words = {"保存期間は90日にします": [{"follows": ["d001"]}], "保存期間は90日に変えます": [{"event": "change"}]}
+    talk = Talk()
+    for word in words:
+        talk.turn(word)
+    place.load(talk).run(Reader(words, [("90日に変えます", "90日にします", "same")]))
+    data, (kept, changed) = shown_in_review(place), words
+    names = {e["statement"]: e["id"] for e in data["events"]}
+    assert [(r["id"], r["registered"], r["topics"]) for m in data["must"] for r in m["readings"]] == [(names[changed], ["d001"], [names[kept]])]
+    assert data["related"] == [{"registered": "d001", "topics": [names[kept]]}] and data["counts"]["related"] == 1
+    assert next(t["stage"] for t in data["topics"] if t["id"] == names[kept]) == 1
+
+
+def test_a_change_not_linked_to_any_registered_decision_is_listed(place):
+    """「変更」「取り消し」「却下」と読まれたのに、どの登録済みの判断にも結ばれなかったもの。必ず見るものには入れないが、結び漏れに気づけるように並べる。"""
+    place.decide("保存期間は30日とする。")
+    words = {"色は青にします": [{}], "期間は90日に変えます": [{"event": "change"}], "色はやめます": [{"event": "withdraw", "follows": ["色は青にします"]}],
+             "原文は共有しません": [{"event": "decline", "nature": "durable"}], "図はやめて表にします": [{"event": "change", "kind": "purpose", "level": "task"}],
+             "誤って送った変更です": [{"event": "change"}], "誤って送った取り消しです": [{"event": "withdraw"}]}
+    talk = Talk()
+    for word in (*words, "いまの発言は、別のプロジェクト宛てでした"):
+        talk.turn(word)
+    place.load(talk).run(Reader(words, misdirected=[(word, "いまの発言は、別のプロジェクト宛てでした") for word in list(words)[-2:]]))
+    data, text = shown_in_review(place), place.cli("review")[1]
+    names = {e["id"]: e["statement"] for e in data["events"]}
+    assert [(names[r["id"]], [names[k] for k in r["topics"]]) for r in data["loose"]] == [
+        ("期間は90日に変えます", ["期間は90日に変えます"]), ("色はやめます", ["色は青にします"]), ("原文は共有しません", ["原文は共有しません"])]
+    assert "・登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 3 件（review）\n" in place.cli("list")[1] and data["counts"]["loose"] == 3
+    assert re.search(r"\n## 登録済みの判断に結ばれなかった「変更」「取り消し」「却下」 3 件\n.+\n- \[決定・未確認\] ③ .+「期間は90日に変えます」 .+\n  原文：.+\n  方針の性質：不明\n"
+                     r"(  .+\n)*- \[未確認\] 取り消し .+「色はやめます」 .+\n  原文：「色はやめます」\n(  .+\n)*  AI が、ex-.+「色は青にします」の中にまとめています（人は未確認）\n", text)
+
+
+def test_a_decision_repeating_an_ended_one_is_shown_as_related(place):
+    """置き換え済みの判断と同じ内容を、もう一度決めたと読まれたもの。いまの判断と食い違うかもしれないので、並べて示す。"""
+    place.decide("保存期間は30日とする。")
+    place.decide("保存期間は90日とする。", "2026-12-03T00:00:00+00:00", 2, status="pending")
+    dm.append_events(place.decisions, [{"event": "change", "change_id": "dc003", "operation": "replace", "target_decision_id": "d001",
+                                        "new_decision_id": "d002", "mode": "confirmed", "timestamp": "2026-12-05T00:00:00+00:00"}])
+    talk = Talk()
+    talk.turn("保存期間は30日にします")
+    place.load(talk).run(Reader({"保存期間は30日にします": [{}]}, [("30日にします", "30日とする", "same")]))
+    assert [(r["registered"], len(r["topics"])) for r in shown_in_review(place)["related"]] == [("d001", 1)]
+    assert "\nd001（置き換え済み）「保存期間は30日とする。」\n- [決定・未確認] ③ " in place.cli("review")[1]
+
+
+def test_a_review_shows_all_that_was_said_around_a_reading(place):
+    """AI の案・理由・時期・その後の発言・印と、同じ発言のほかの読み取りの件数も出る。"""
+    place.decide("保存期間は30日とする。")
+    talk = Talk()
+    talk.turn("保存期間を見直してください", "案1：保存期間を90日に延ばします。\n案2：いまのままにします。")
+    talk.turn("案1で変更します。調査に使うためです。\n次の版から適用します。\n色は青にします。")
+    talk.turn("さきほどの変更は、いったん保留にします")
+    place.load(talk).run(says({"items": [
+        item(1, "案1で変更します", 3, event="change", statement="保存期間を90日に変える。", ai=[{"n": 2, "quote": "保存期間を90日に延ばします"}], follows=["d001"],
+             reason={"n": 3, "quote": "調査に使うためです"}, when={"n": 3, "quote": "次の版から"}, nature="interim", nature_basis={"n": 3, "quote": "次の版から適用します"}),
+        item(2, "色は青にします", 3), item(3, "いったん保留にします", 5, event="defer", statement="保存期間の変更を保留にする。", follows=[1])]}))
+    (said,), text = shown_in_review(place)["must"], place.cli("review")[1]
+    assert said["other_readings"] == 1 and f"\n1. {cand._local(datetime.fromisoformat(said['at']))} の発言（ほかの読み取り 1 件は list）\n" in text
+    assert ("  原文：「案1で変更します。調査に使うためです。」\n  AI の案：「案1：保存期間を90日に延ばします。」\n  述べた理由：「調査に使うためです」\n"
+            "  時期：「次の版から」\n  方針の性質：一時的な運用方針（根拠「次の版から適用します」）\n  関係する登録済みの判断：d001\n  保留：") in text
+    assert "- [保留・未確認] ① " in text and "そのほかは、確かめなくても、未確認のまま残ります（list）：②続く方針の決定 0 件／③続く方針かを決められない決定 1 件／④" in text
+
+
 # --- 再実行・強制終了・同時起動 ---
 
 
@@ -1485,7 +1779,7 @@ def test_nothing_outside_the_candidate_store_is_written(place):
     place.run(reader)
     key = place.json("list")["topics"][0]["id"]
     kept = tree(place.store)
-    for args in (("plan",), ("status",), ("list",), ("list", "--as-of", "2026-12-18"), ("show", key), ("verify",)):
+    for args in (("plan",), ("status",), ("list",), ("list", "--as-of", "2026-12-18"), ("review",), ("show", key), ("verify",)):
         for form in ((), ("--json",)):
             assert place.cli(*args, *form)[0] == 0
     assert tree(place.store) == kept and {name: tree(place.folder / name) for name in outside} == outside
@@ -1722,6 +2016,7 @@ def test_a_message_linked_to_the_wrong_items_changes_only_the_shown_states(place
     place.load(first).run(Reader({keep: [{"nature": "durable"}], goal: [{"kind": "purpose", "level": "project"}],
                                   plan: [{"event": "change", "follows": ["d001"]}], idea: [{"event": "raise"}]}))
     memory, was, lines = tree(place.folder / "memory"), place.json("list"), place.cli("list")[1].split("\n")
+    said = place.json("review")["must"]
     stop, drop, refuse, later = "資料作りはやめます", "図の作成はやめます", "赤い見出しは採りません", "表の並べ替えは後で決めます"
     second = Talk(S2, "2026-12-19T00:00")
     second.turn("。".join((stop, drop, refuse, later)))
@@ -1740,7 +2035,11 @@ def test_a_message_linked_to_the_wrong_items_changes_only_the_shown_states(place
         assert re.search(rf"\n- \[{label}・未確認\] {'①②③④'[stage - 1]} 2026-12-18 .+「{word}」 {ids[word]}\n(  関係する登録済みの判断：d001\n)?"
                          rf"  {label}：2026-12-19 .+「{by}」 {ids[by]}（AI のつなぎによる）\n", text)
         assert re.search(rf"・.+：「{word}」\n(.+\n)+  会話での状態：{label}・未確認（{ids[word]}）AI のつなぎによる\n(.*\n)+  2026-12-19 .+ {label}「{by}」", place.cli("show", ids[word])[1])
-    note = "ほかの発言で「取り消し」「却下」「保留」になった項目は、段を下げません（AI が別の件を結び間違えたかもしれないため）：①〜③に {}。はじめからそう読まれた項目は④です"
+        if stage == 1:  # 必ず見るものにも、変わる前の内容と、何で変わったかが、AI の結び付けだと分かる形で出る
+            assert re.search(rf"\n- \[{label}・未確認\] ① .+「{word}」 {ids[word]}\n  見る理由：.+\n(  .+\n)+  {label}：2026-12-19 .+「{by}」 {ids[by]}（AI のつなぎによる）\n",
+                             place.cli("review")[1])
+    assert shown_in_review(place)["must"] == said and [[ids[goal]], [ids[plan]]] == [[r["id"] for r in m["readings"]] for m in said]  # 必ず見るものから外れない
+    note = "ほかの発言で「取り消し」「却下」「保留」になった項目は、段を下げません（AI が別の件を結び間違えたかもしれないため）：①〜③に {}。はじめからそう読まれた項目は、必ず見るものでなければ④です"
     stages = [line for line in lines if line.startswith("①〜④は確認の段")]
     assert note.format("0 件") in lines and len(stages) == 1 and f"\n{stages[0]}\n{note.format('3 件')}\n" in text  # 段の件数は、前と同じ
     for states in ("決定", "検討中,保留", "取り消し,却下"):  # 絞り込んだ一覧でも、変わった項目があることは分かる
@@ -1798,41 +2097,148 @@ def test_links_are_given_short_sentences_in_parts_that_fit(place):
     assert len(linked) == len(set(linked)) == 6
 
 
-def test_links_that_cannot_fit_stop_instead_of_leaving_something_out(place, capsys):
-    place.load(*several()).configure(link={"max_chars": 50})
+def test_links_stop_instead_of_leaving_out_a_registered_decision(place, capsys):
+    """登録済みの判断と、新しいできごと1件だけで上限を超えるときは、登録済みの判断を省かずに止める。読み取った候補は残る。"""
+    for number in range(1, 4):
+        place.decide(f"登録済みの判断{number}は、長い文で書いてある。" * 3, number=number)
+    place.load(*several()).configure(link={"max_chars": 250})
     reader = Reader(READS, LINKS)
-    assert place.run(reader)[0] == 1 and "上限を超えます" in capsys.readouterr().err
-    assert reader.count("link") == 0 and place.json("status")["unlinked"] == 3 and place.cli("list")[0] == 2
+    assert place.run(reader)[0] == 1
+    err = capsys.readouterr().err
+    assert "上限を超えます" in err and "登録済みの判断を省くことはしません" in err
+    assert reader.count("link") == 0 and place.json("status")["unlinked"] == 3 and place.cli("list")[0] == 2 and len(place.states()) == 3
+    place.configure(link={"max_chars": 400})
+    assert place.run(reader)[0] == 0 and place.json("status")["unlinked"] == 0
+    assert all(text.count("（有効）登録済みの判断") == 3 and len(text) <= 400 for p, text in reader.inputs if p == "link")
 
 
-def test_the_amount_given_to_the_ai_never_passes_the_limit_while_candidates_grow(place, capsys):
-    """候補が増え続けても、1回に渡す量は上限を超えない。近づいたら知らせ、達したら、省かずに止める。読み取りは残る。"""
-    talk, limit, warned, stopped, load = Talk(), 1500, [], None, None
-    words = [f"方針{n:02d}は採用することに決めました" for n in range(40)]
+def test_the_amount_given_to_the_ai_never_passes_the_limit_while_candidates_grow(place):
+    """候補が増え続けても、つなぎは止まらず、1回に渡す量は上限を超えない。登録済みの判断は、いつも全部渡す。渡さなかった話題は、件数で示す。"""
+    talk, limit, warned, narrowed = Talk(), 620, [], []
+    words = [f"方針{n:02d}は採用することに決めました" for n in range(16)]
     reader = Reader({word: [{}] for word in words})
     place.configure(link={"max_chars": limit})
     place.decide("古い記録は消さない。")
     for count, word in enumerate(words, start=1):
         talk.turn(word)
-        before = reader.count("link")
         code, text = place.load(talk).run(reader)
-        assert reader.count("link") - before <= 2 and len(place.book().events) == count
-        if code == 1:
-            stopped = count
-            break
-        given = [text for p, text in reader.inputs if p == "link"][-1]
-        new, = re.findall(r"^N\d+ .+\n", given, flags=re.M)
-        assert load is None or len(given) == load["chars"] + len(new)  # 知らせた量は、次に渡した量から、新しい1件を除いたもの
-        load = place.json("plan")["link_load"]
+        links = [text for p, text in reader.inputs if p == "link"]
+        assert code == 0 and len(links) == count and len(links[-1]) <= limit and "d001（有効）古い記録は消さない。\n" in links[-1]
+        source = max((r for r in place.records() if r["process"] == "link"), key=lambda r: len(r["input"]["topics"]) + r["input"].get("left_out", 0))["input"]
+        given = len(re.findall(r"^T\d+ ", links[-1], flags=re.M))
+        assert given == len(source["topics"]) and given + source.get("left_out", 0) == count - 1
+        assert re.findall(r"^N\d+ .+(方針\d\d)", links[-1], flags=re.M) == [word[:4]]
+        assert ("left_out" in source) == (given < count - 1)  # 全部渡したときは、記録に何も足さない
+        narrowed.append("left_out" in source)
+        load, status = place.json("plan")["link_load"], place.json("status")
         warned.append(load["near_limit"])
-        assert load["topics"] == count and load["chars"] <= load["max_chars"] == limit and load["near_limit"] == (load["chars"] >= limit * 0.8)
-        assert text.count("つなぎのたびに渡す話題") == text.count("[確認] つなぎのたびに渡す話題") == load["near_limit"]
-        assert f"話題 {count} 件・{load['chars']} 文字（上限 {limit} 文字の" in place.cli("plan")[1]
-    assert 10 < stopped < 40 and warned == sorted(warned) and warned[0] is False and warned[-1] is True  # 止まる前に、知らせている
-    assert "上限を超えます" in capsys.readouterr().err and max(len(text) for p, text in reader.inputs if p == "link") <= limit
-    assert set(place.states()) == set(words[:stopped]) and place.json("status")["unlinked"] == 1  # つなげなかった分も、一覧に出る
-    place.configure(link={"max_chars": limit * 2})
-    assert place.run(reader)[0] == 0 and place.json("status")["unlinked"] == 0
+        assert (load["topics"], load["decisions"], load["max_chars"], load["near_limit"]) == (count, 1, limit, load["chars"] > limit * 2 / 3)
+        assert text.count("つなぎで見比べるもの：") == text.count("[確認] つなぎで見比べるもの：") == load["near_limit"]
+        assert f"話題 {count} 件と登録済みの判断 1 件で {load['chars']} 文字（1回の上限 {limit} 文字の {load['chars'] * 100 // limit}%）" in place.cli("plan")[1]
+        assert status["links_left_out"] == {"calls": sum(narrowed), "most": source.get("left_out", 0)} and status["unlinked"] == 0
+        told = f"  [確認] つなぎ {sum(narrowed)} 回で、上限のため、いまある話題の一部（1回に最大 {source.get('left_out')} 件）を渡していません。"
+        assert all((told in place.cli(name)[1]) == any(narrowed) for name in ("list", "status", "review"))
+    assert warned == sorted(warned) and narrowed == sorted(narrowed) and 0 < warned.index(True) < narrowed.index(True) < 14  # 絞る前に、知らせている
+    assert load["chars"] > limit and set(place.states()) == set(words) and place.json("verify")["errors"] == []
+    talk.turn("方針99は採用することに決めました")
+    more = Reader({"方針99は採用することに決めました": [{}]})
+    assert place.load(talk).run(lambda process, *rest: more(process, *rest) if process == "extract" else ("だめ", None, CALL_LOG))[0] == 1
+    assert place.json("status")["links_left_out"]["calls"] == sum(narrowed)  # 失敗した回は、数えない
+
+
+def link_work(new, topics, decisions=(), **settings):
+    """つなぎの次の1回分。new と topics は、できごと。decisions は、登録済みの判断の ID か、{ID: 内容}。"""
+    book = object.__new__(cand.Candidates)
+    book.events, book.links, book.link_generation, book.linked = {e.id: e for e in (*topics, *new)}, [], 1, {e.id for e in topics}
+    known = [{"id": d, "status": "active", "statement": decisions[d] if isinstance(decisions, dict) else f"{d} の内容"} for d in decisions]
+    book.ledger = type("Ledger", (), {"at": lambda self, moment=None: known, "timeline": lambda self, moment=None: ([], [])})()
+    return book.link_work({**SETTINGS, **settings})
+
+
+def test_topics_are_all_given_while_they_fit(monkeypatch):
+    """入りきるうちは、渡す文字列も記録も、選ぶ仕組みが無かったときと同じ。1文字でも足りなくなったときだけ選ぶ。"""
+    monkeypatch.setattr(dm, "decision_version", lambda d: "v")
+    topics, new = [ev(f"t{n}", n, "decide") for n in range(9)], [ev("n1", 20, "decide", ["t3"]), ev("n2", 21, "raise")]
+    whole = cand.link_input(new, [(e, cand.Topic(e.id, D)) for e in topics], [{"id": "d1", "status": "active", "statement": "d1 の内容"}])
+    work = link_work(new, topics, ["d1"], max_chars=len(whole))
+    assert work["text"] == whole and work["input"] == {"new": ["n1", "n2"], "topics": [e.id for e in topics], "decisions": [{"id": "d1", "version": "v"}]}
+    work = link_work(new[:1], topics, ["d1"], max_chars=len(whole) - 2 - len(whole.split("\n")[-3]))
+    assert work["input"]["left_out"] == 1 and len(work["input"]["topics"]) == 8 and "d1（有効）d1 の内容\n" in work["text"]
+
+
+def test_close_topics_and_recent_topics_are_chosen_and_kept_in_order():
+    """入りきらないときは、文の近い古い話題と、新しい話題を渡す。並びは変えない。どれを渡したかは、番号から分かる。"""
+    old, late = "会話の{}番目の一覧を、画面の左に並べて出す", "部品{}の色と形を順番に決めておくこと"
+    topics = [replace(ev(f"f{n:02d}", n, "decide"), statement=(old if n < 50 else late).format(f"{n:02d}")) for n in range(60)]
+    topics[7] = replace(topics[7], statement="会話の原文は、六十日を過ぎても消さずに残す")
+    new = [replace(ev("n1", 90, "change"), statement="会話の原文は、九十日を過ぎたら消す")]
+    work = link_work(new, topics, max_chars=1200)
+    chosen = work["input"]["topics"]
+    assert chosen == sorted(chosen) and "f07" in chosen and {"f57", "f58", "f59"} <= set(chosen) and len(chosen) + work["input"]["left_out"] == 60
+    assert 0.6 < sum(k < "f50" for k in chosen) / len(chosen) < 0.8  # 近いものが、もっとたくさんあっても、新しいものの分は残す
+    lines = re.findall(r"^T(\d+) .+ (\S+)$", work["text"], flags=re.M)
+    assert [(int(n), statement) for n, statement in lines] == [(n, next(e.statement for e in topics if e.id == k)) for n, k in enumerate(chosen, start=1)]
+    assert len(work["text"]) <= 1200 and link_work(new, topics, max_chars=1200) == work
+
+
+def test_the_limit_is_kept_with_any_sizes():
+    """新しいできごとの数・文の長さ・受けている先・上限が何でも、上限を超えず、登録済みの判断と、新しいできごと1件以上は必ず渡す。それもできなければ止まる。"""
+    seen, stopped = Counter(), 0
+    for seed in range(300):
+        rng = random.Random(seed)
+
+        def made(key, day, follows=()):
+            return replace(ev(key, day, rng.choice(list(cand.EVENT_LABELS)), follows), statement="".join(rng.choices("記憶判断の方針を保存する会話", k=rng.randint(2, 90))))
+        topics = [made(f"t{n:02d}", n / 10) for n in range(rng.randint(0, 60))]
+        new = [made(f"n{n:02d}", 50 + n, rng.sample([e.id for e in topics], min(len(topics), rng.randint(0, 2)))) for n in range(rng.randint(1, 20))]
+        limit = rng.randint(400, 6000)
+        decisions = {f"d{n}": "決めたこと" * rng.randint(1, limit // 15) for n in range(rng.randint(0, 5))}
+        least = len(cand.link_input(new[:1], [], [{"id": d, "status": "active", "statement": s} for d, s in decisions.items()]))
+        if least > limit:
+            with pytest.raises(cand.CandidateError, match=f"{least} 文字、上限 {limit} 文字"):
+                link_work(new, topics, decisions, max_chars=limit)
+            stopped += 1
+            continue
+        work = link_work(new, topics, decisions, max_chars=limit)
+        source, count = work["input"], len(work["input"]["new"])
+        given = [e.id for e in topics if e.id in source["topics"]]
+        assert len(work["text"]) <= limit and count >= 1 and source["new"] == [e.id for e in new[:count]] and source["topics"] == given
+        assert all(f"{d}（有効）{s}\n" in work["text"] for d, s in decisions.items()) and source.get("left_out", 0) == len(topics) - len(given)
+        if "left_out" in source:  # 新しいできごとに使うのは、上限の3分の1まで。残りは話題に使う
+            assert count == 1 or len(cand.link_input(new[:count], [], [])) <= limit / 3
+            assert len(work["text"]) > limit * 0.6 or min(len(e.statement) for e in topics if e.id not in given) + 60 > limit - len(work["text"])
+        seen["left_out" in source, count < len(new)] += 1
+    assert min(stopped, *(seen[key] for key in product((False, True), repeat=2))) > 5, (seen, stopped)
+    many = [replace(ev(f"t{n:03d}", n / 10, "withdraw"), statement="短い") for n in range(600)]  # 1行が、見積もりより長くなるもの
+    assert 7900 < len(link_work([ev("n1", 90, "decide")], many, max_chars=8000)["text"]) <= 8000
+
+
+def test_topics_equally_close_are_taken_from_the_newest():
+    """近さが同じなら、新しいものから選ぶ。足す順（集合の並び）で変わる計算の端数に、左右されない。"""
+    for turn in range(20):  # 端数が出るかは言葉によるので、何回か確かめる
+        words = ["".join(chr(0x4E00 + 100 * turn + 4 * word + n) for n in range(4)) for word in range(9)]
+
+        def made(key, day, mark):  # 同じ言葉を違う順に並べ、1件ごとに違う字でつなぐ。どれも、近さはちょうど同じになる
+            return replace(ev(key, day, "decide"), statement=mark.join(random.Random(f"{key}{turn}").sample(words, 9)))
+        source = link_work([made("n1", 90, "新")], [made(f"t{n:03d}", n / 10, chr(0x9000 + n)) for n in range(120)], max_chars=4000)["input"]
+        assert source["left_out"] > 20 and source["topics"] == [f"t{n:03d}" for n in range(source["left_out"], 120)]
+
+
+def test_the_choice_of_topics_does_not_depend_on_the_process():
+    """同じ入力なら、別のプロセスでも、同じ話題を選ぶ（端数の足し方や、集合の並びに左右されない）。"""
+    code = """
+import random, sys
+sys.path[:0] = [sys.argv[1]]
+from test_candidates import ev, link_work
+from dataclasses import replace
+rng = random.Random(5)
+def made(key, day):
+    return replace(ev(key, day, "decide"), statement="".join(rng.choices("記憶判断の方針を保存する会話", k=30)))
+print(link_work([made(f"n{n}", 90 + n) for n in range(5)], [made(f"t{n:03d}", n / 10) for n in range(300)], max_chars=6000)["input"])
+"""
+    found = {subprocess.run([sys.executable, "-c", code, str(Path(__file__).parent)], env={**os.environ, "PYTHONPATH": str(SRC), "PYTHONHASHSEED": seed},
+                            capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout for seed in "0123"}
+    assert len(found) == 1 and "left_out" in found.pop()
 
 
 def test_a_talk_too_long_for_one_call_is_left_unread_and_the_rest_is_read(place, monkeypatch):
@@ -1922,7 +2328,8 @@ def test_the_list_separates_kinds_and_never_guesses_the_first_purpose(place):
             "1つの項目にまとめた発言は、AI が「同じ内容」「維持」などと読んだものか、同じ文の再送です。人が同じ件だと確かめたものではありません\n"
             "登録済みの判断の状態は、判断のログのものです。会話の読み取りでは変わりません\n") in text
     assert "当初の目的：未登録" in text and "一覧に無いことは、決まっていないことを意味しません" in text and cand.NOT_REVIEWED in text
-    assert ("\n①〜④は確認の段（どれから確かめるかの案）です。正しいか、承認したかは表しません：①全体の目的の決定と、登録済みの判断の変更の候補 1 件／"
+    assert ("\n①〜④は確認の段（どれから確かめるかの案）です。正しいか、承認したかは表しません："
+            "①必ず見るもの（登録済みの判断の変更・取り消し・却下の候補と、全体の目的） 1 件／"
             "②続く方針の決定 4 件／③続く方針かを決められない決定 1 件／④そのほか（見たいときだけ見る） 1 件\n") in text
     assert re.findall(r"^- \[決定・未確認\] (.) ", text, flags=re.M) == ["①", "②", "②", "②", "②", "④", "③"]  # 見出しの順
     data = place.json("list")
@@ -1954,9 +2361,10 @@ def test_json_has_what_later_steps_need(place):
 def test_control_characters_are_not_sent_to_the_terminal(place):
     talk = Talk()
     talk.turn("保存期間は90日\x1b[31mにします")
-    place.load(talk).run(says({"items": [item(quote="保存期間は90日\x1b[31mにします", statement="\x1b[2J90日 \ud800")]}))
-    key = place.json("list")["topics"][0]["id"]
-    assert "\x1b" not in place.cli("list")[1] + place.cli("show", key)[1] + place.cli("status")[1]
+    place.load(talk).run(says({"items": [item(quote="保存期間は90日\x1b[31mにします", statement="\x1b[2J90日 \ud800"),
+                                         item(2, "保存期間は90日\x1b[31mにします", kind="purpose", level="project", statement="\x1b[2J目的")]}))
+    key, shown = place.json("list")["topics"][0]["id"], place.cli("review")[1]
+    assert "\x1b" not in place.cli("list")[1] + place.cli("show", key)[1] + place.cli("status")[1] + shown and "  原文：「保存期間は90日\\x1b[31mにします」" in shown
 
 
 def test_unknown_or_ambiguous_ids_are_refused(place, capsys):
