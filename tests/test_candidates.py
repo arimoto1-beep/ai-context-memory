@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_context_memory import audit
 from ai_context_memory import candidates as cand
 from ai_context_memory import decisions as dm
 from ai_context_memory import devlog, intake, llm
@@ -2340,6 +2341,147 @@ def test_the_list_separates_kinds_and_never_guesses_the_first_purpose(place):
     assert set(place.states("--state", "検討中,保留")) == set() and len(place.states("--state", "決定")) == 7
     with pytest.raises(SystemExit):
         place.cli("list", "--state", "承認")
+
+
+CONFIRMED = {"mode": "confirmed", "presented": "見せた文面", "approval_input": "y"}
+
+
+def test_a_registered_purpose_is_given_and_shown_as_a_purpose(place):
+    """判断のログに登録した目的（D3）。判断とは分けて AI に渡し、当初の目的は、置き換えた後も当初の目的として示す。"""
+    early, late = "2026-12-02T00:00:00+00:00", "2026-12-20T00:00:00+00:00"
+    place.decide("保存期間は90日にする", early, 1)
+    place.decide("判断を忘れないこと", early, 2, kind="purpose", purpose={"role": "initial", "related": []}, **CONFIRMED)
+    said = "目的は記事づくりにも広げます"
+    talk = Talk()
+    talk.turn(said)
+    reader = Reader({said: [{"kind": "purpose", "level": "project", "event": "change", "follows": ["d002"]}]})
+    place.load(talk).run(reader)
+    assert "\nd001（有効）保存期間は90日にする\nd002（目的・有効）判断を忘れないこと\n" in reader.inputs[0][1]
+    first = {"id": "d002", "statement": "判断を忘れないこと", "status": "active", "recorded_at": early, "superseded_by": None}
+    line = f"当初の目的：d002（有効）「判断を忘れないこと」（{early} に、利用者が書いて登録したもの）"
+    for command in ("list", "review"):
+        assert place.json(command)["initial_purpose"] == first and line in place.cli(command)[1]
+    must = place.json("review")["must"]
+    assert [r["registered"] for m in must for r in m["readings"]] == [["d002"]]  # 登録済みの目的の変更の候補は、必ず見る
+    assert "登録済み（目的・有効）" in place.cli("show", "d002")[1] and place.json("show", "d002")["event"]["kind"] == "purpose"
+    change = {"operation": "replace", "target_decision_id": "d002", "new_decision_id": "d003", "project": PROJECT, "timestamp": late, "evidence": said}
+    place.decide("判断を忘れず、記事にも使うこと", late, 3, kind="purpose", purpose={"role": "replaces", "related": ["d002"]}, **{**CONFIRMED, "status": "pending"})
+    dm.append_events(place.decisions, [{"event": "propose", "proposal_id": "dp001", **change},
+                                       {"event": "change", "change_id": "dc004", "proposal_id": "dp001", **CONFIRMED, **change}])
+    assert place.json("list")["initial_purpose"] == {**first, "status": "superseded", "superseded_by": "d003"}
+    assert "当初の目的：d002（置き換え済み）「判断を忘れないこと」" in place.cli("list")[1]
+    assert place.json("list", "--as-of", "2026-12-01")["initial_purpose"] is None
+    assert cand.NO_INITIAL_PURPOSE in place.cli("list", "--as-of", "2026-12-01")[1]
+
+
+# --- 候補から承認した記録と、その点検（audit.py の --devlog） ---
+
+
+def approve(place, event, number=1, **changes):
+    """候補を利用者が承認したときの登録（docs/ledger.md の 1）。候補の出力（list --json）の項目を、そのまま出典にする。"""
+    source = {k: event[k] for k in ("id", "content_sha256", "session_id", "utterance_id", "kind", "event", "statement", "evidence", "ai")}
+    more = {"evidence": "\n".join(q["quote"] for q in event["evidence"]), "candidate": source, "nature": event["nature"],
+            "nature_basis": event["nature_basis"], **CONFIRMED, **changes}
+    place.decide(event["statement"], event["at"], number, **more)
+
+
+@pytest.fixture
+def read(place):
+    """AI の案への同意と、性質の根拠のある候補を1つ読み取った場所。(場所, 候補)。"""
+    talk = Talk()
+    talk.turn("保存の形はどうしますか", "形は1行1件を推奨します。\r\n理由は、追記だけで済むためです。")
+    talk.turn("推奨のとおりで\r\nお願いします。当面はこれで進めます")
+    place.load(talk).run(Reader({"お願いします": [{"ai": [{"n": 2, "quote": "1行1件を推奨します。\n理由は"}], "nature": "interim",
+                                               "user": [{"n": 3, "quote": "推奨のとおりで\nお願いします"}], "nature_basis": {"n": 3, "quote": "当面は"}}]}))
+    (event,) = [e for e in place.json("list")["events"]]
+    assert event["ai"] and event["nature_basis"] and "\r\n" in event["evidence"][0]["quote"]
+    return place, event
+
+
+def inspect(place, *args):
+    """点検の報告（JSON）。会話原文などは無い場所なので、判断の出典の結果だけを見る。"""
+    out = io.StringIO()
+    code = audit.main(["--data-dir", str(place.decisions.parent), "--json", *map(str, args)], out)
+    report = json.loads(out.getvalue())
+    found = [(f["severity"], f["target"], f["detail"]) for f in report["findings"] if f["target"].startswith("decisions")]
+    assert code == int(any(severity == "error" for severity, _, _ in found))
+    return report, found
+
+
+def test_a_candidate_as_listed_can_be_registered_and_its_source_is_verified(read):
+    place, event = read
+    approve(place, event)
+    before = tree(place.folder)
+    report, found = inspect(place, "--devlog", place.devlog)
+    assert found == [] and report["links"] == {"decision_candidates": {"verified": 1}} and report["files"]["devlog"]["status"] == "ok"
+    assert "取り込んだ" not in "".join(f["detail"] for f in report["findings"]) and tree(place.folder) == before  # 何も書かない
+    (kept,) = dm.load_state(place.decisions)["decisions"].values()
+    assert kept["approved_by"] == "dc001" and kept["nature"] == "interim" and kept["candidate"]["id"] == event["id"]
+
+
+def test_a_source_that_was_not_checked_is_reported(read):
+    place, event = read
+    approve(place, event)
+    for args, status in (((), "not_given"), (("--devlog", place.folder / "none"), "missing")):
+        report, ((severity, _, detail),) = inspect(place, *args)
+        assert severity == "warning" and "1 件の出典を、確かめていません（d001" in detail
+        assert report["links"] == {"decision_candidates": {"unchecked": 1}} and report["files"]["devlog"]["status"] == status
+    out = io.StringIO()
+    audit.main(["--data-dir", str(place.decisions.parent)], out)
+    assert "- decision_candidates: 会話の記録を読めず未確認 1" in out.getvalue()
+
+
+@pytest.mark.parametrize("wrong, detail", [
+    (lambda e: {"evidence": [{**e["evidence"][0], "start": e["evidence"][0]["start"] + 1, "end": e["evidence"][0]["end"] + 1}]}, "その位置にありません"),
+    (lambda e: {"evidence": [{**e["evidence"][0], "utterance_id": e["ai"][0]["utterance_id"]}]}, "その位置にありません"),
+    (lambda e: {"evidence": e["ai"]}, "発言者が違います（assistant）"),
+    (lambda e: {"ai": e["evidence"]}, "発言者が違います（user）"),
+    (lambda e: {"ai": [{**e["ai"][0], "utterance_id": "gone"}]}, "発言 gone が、取り込んだ会話にありません"),
+    (lambda e: {"session_id": S2}, "取り込んだ会話にありません"),
+    (lambda e: {"utterance_id": e["ai"][0]["utterance_id"]}, "述べた日時"),
+], ids=["position", "utterance", "speaker", "ai-speaker", "lost", "session", "moment"])
+def test_a_source_that_differs_from_the_conversation_is_an_error(read, wrong, detail):
+    place, event = read
+    approve(place, {**event, **wrong(event)})
+    report, found = inspect(place, "--devlog", place.devlog)
+    assert found and all(severity == "error" and target == "decisions.d001" for severity, target, _ in found)
+    assert detail in " ".join(text for _, _, text in found)
+    assert report["links"] == {"decision_candidates": {"dangling" if "取り込んだ会話にありません" in detail else "mismatch": 1}}
+
+
+def test_every_part_of_an_approval_is_compared_with_the_conversation(read):
+    place, event = read
+    basis = event["nature_basis"]
+    approve(place, event, 1, nature_basis={**basis, "start": basis["start"] - 1, "end": basis["end"] - 1})
+    approve(place, event, 2, uttered_at="2026-12-19T00:00:00+00:00")
+    approve(place, event, 3, project="other")
+    place.decide("ログは残す", event["at"], 4, **CONFIRMED, kind="purpose", purpose={"role": "initial", "related": []})
+    approve(place, event, 5)
+    dm.append_events(place.decisions, [dm.plan_revert(dm.load_state(place.decisions), "dc005", "dr001", event["at"])])
+    source = {k: v for k, v in event.items() if k not in ("nature", "nature_basis")}
+    place.decide("古い方針", event["at"], 6, mode=None)
+    dm.append_events(place.decisions, [{"event": "propose", "proposal_id": "dp001", "operation": "end", "target_decision_id": "d006", "project": PROJECT,
+                                        "timestamp": event["at"], "uttered_at": event["at"], "evidence": event["evidence"][0]["quote"],
+                                        "candidate": {**source, "session_id": S3}}])
+    report, found = inspect(place, "--devlog", place.devlog)
+    texts = {target: " ".join(d for _, t, d in found if t == target) for _, target, _ in found}
+    assert "「当面は」が、発言" in texts["decisions.d001"] and "述べた日時" in texts["decisions.d002"]
+    assert "判断のプロジェクト「other」" in texts["decisions.d003"] and "取り込んだ会話にありません" in texts["decisions.dp001"]
+    assert "decisions.d004" not in texts and "decisions.d005" not in texts  # 自分で書いた目的と、登録を取り消したもの
+    assert report["links"]["decision_candidates"] == {"mismatch": 3, "dangling": 1} and report["links"]["decisions"]["approved_input"] == 1
+    only = inspect(place, "--devlog", place.devlog, "--project", "other")
+    assert {target for _, target, _ in only[1]} == {"decisions.d003"}
+
+
+def test_a_broken_record_of_the_conversation_is_reported(read):
+    place, event = read
+    approve(place, event)
+    for path in (place.devlog / devlog.INTAKE_DIR / intake.RECORDS_DIR).rglob("*.json"):
+        if event["utterance_id"] in path.read_text(encoding="utf-8"):
+            path.write_bytes(path.read_bytes().replace("当面".encode(), "今後".encode()))
+    report, found = inspect(place, "--devlog", place.devlog)
+    assert report["files"]["devlog"]["status"] == "broken" and any("読めない記録が 1 件" in f["detail"] for f in report["findings"])
+    assert "取り込んだ会話にありません" in found[0][2]
 
 
 def test_json_has_what_later_steps_need(place):

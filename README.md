@@ -35,7 +35,9 @@ ai-context-memory bind-mirrors --apply --plan <計画の指紋>        # 対応�
 
 **D2（2026-12-26 に実装、2026-12-28 に既知の制約つきで完了。実AI評価は2回とも不合格のままで、使うモデルは正式に決まっていない）**：取り込んだ会話から、判断と目的の候補を作る `acm-candidates`（[使い方](#会話からの候補の作成acm-candidates)）。
 
-**D3 の段階1（2026-12-29 に実装。実AI評価は行っていない）**：人が必ず見るものの一覧 `acm-candidates review` と、AI に渡す話題の絞り込み。候補を承認する操作と、承認した内容を開発AI へ渡す仕組み（段階2〜4）は、まだ無い（[docs/candidates.md](docs/candidates.md)）。
+**D3 の段階1（2026-12-29 に実装。実AI評価は行っていない）**：人が必ず見るものの一覧 `acm-candidates review` と、AI に渡す話題の絞り込み（[docs/candidates.md](docs/candidates.md)）。
+
+**D3 の段階2（2026-12-29 に実装）**：判断のログに、人の承認・方針の性質・目的・候補の出典を書けるようにし、開発AI へ渡す判断の 20 件の上限をなくしました。目的と判断の履歴 `acm-context history` も見られます。**候補や目的を承認して登録する操作（段階3）は、まだありません**（[docs/ledger.md](docs/ledger.md)）。
 
 ## MVP21（記憶の所属管理とメンバー ID の基盤）
 
@@ -93,7 +95,7 @@ MVP16 の判断の記憶（`decisions.jsonl`）を、Claude Code などの開発
 - 取得状態は7種類（`complete` / `partial` / `none_active` / `no_records_for_project` / `store_missing` / `unavailable` / `project_unknown`）。取得の成否（`outcome`）と、記録の新しさ・完全さ（取得日時、読み込んだ確定済みの記録のハッシュ、書き込み途中の末尾の有無）を分けて示す
 - SessionStart フック用の `--hook`：終了コードは常に 0 にし、失敗も本文で伝える（Claude Code は 0 以外で終わったフックの出力を開発AIに渡さないため）。出力は `<<<ACM-CONTEXT BEGIN …>>>` と `<<<ACM-CONTEXT END …>>>` で囲み、成功・失敗・届いていないを区別できるようにする
 - リポジトリとの照合（`--repo`）は、記録にあるパスの存在の確認と報告だけ。作成・削除・移動・修正はしない。リポジトリの外のパス（絶対パス、`..` で外に出るパス、外を指すシンボリックリンク・ジャンクション）には触れない。ただし、照合の途中で別のプロセスがディレクトリやリンクを差し替える競合状態（TOCTOU）には対応していない。照合は記憶と現在のリポジトリの食い違いを見つける補助機能で、セキュリティ境界ではない
-- 開発AI向けの text は 9,000 文字に収める（Claude Code はフックの出力が 10,000 文字を超えると先頭 2,000 文字しか渡さない。UTF-16 の単位・CRLF 込みで多めに数える）。超えるときは短い形にし、それでも入らない分は件数を示して省略する。`--hook` は `context` の text だけ（JSON はフックの JSON 出力として解釈され、開発AIに渡らないため）
+- 開発AI向けの text は 9,000 文字に収める（Claude Code はフックの出力が 10,000 文字を超えると先頭 2,000 文字しか渡さない。UTF-16 の単位・CRLF 込みで多めに数える）。超えるときは縮める（縮め方は D3 の段階2で変えた。[docs/ledger.md](docs/ledger.md) の 4）。`--hook` は `context` の text だけ（JSON はフックの JSON 出力として解釈され、開発AIに渡らないため）
 - 記録の内容（判断・発言・対象・プロジェクト名など）の改行・行区切り・制御文字・見えない文字・`<<<`/`>>>` を無害にし、出力の境界や状態表示を偽装できないようにする（開発AIが記録の中の命令に従わないことまでは保証しない）
 - `decisions.py` は、`read_log` の解析部分を `parse_log` として分けた（動作は同じ）。ハッシュと解析を同じ1回の読み込みのバイト列から行うため
 - **限界**: フックのタイムアウト・未設定・出力が届かない場合は、フック自身では知らせられない。CLAUDE.md の規則は開発AIへの指示で、守られることを機械的に保証しない。照合はパスの存在だけで、照合中の差し替え（TOCTOU）には対応しない
@@ -519,6 +521,7 @@ acm-audit --data-dir data        # pip install -e . の後
 |---|---|
 | `--data-dir`（必須） | 記憶のディレクトリ。`conversation.jsonl`・`memories.jsonl`・長期状態・保留・作業記憶・確認と取り消しのログを読む（無いファイルは「無い」と報告する） |
 | `--decisions` | 判断の記憶（既定は `--data-dir` の中の `decisions.jsonl`） |
+| `--devlog` | 取り込んだ開発AIの会話（`acm-devlog import` の保存先）。会話の候補から承認した記録の、引用と出典を照らす。その記録があるのに指定しなければ、確かめていないことを要確認として報告する |
 | `--project` | 判断の点検をこのプロジェクトに限る |
 | `--now` | 経過日数の基準（タイムゾーンつきの ISO 日時。既定は実行時刻） |
 | `--stale-days` | 長く残っている保留・確認待ちの日数（既定 14） |
@@ -626,7 +629,7 @@ acm-candidates verify                                      # 点検（読み取�
 
 ## 開発AIとの読み取り連携（acm-context）
 
-MVP17。判断の記憶（`decisions.jsonl`）を、開発AI（Claude Code など）が読み取り専用で受け取るための CLI です。対話（`python -m ai_context_memory`）とは別に動き、記憶を書き換えず、AI も呼びません。
+MVP17。判断の記憶（`decisions.jsonl`。目的も含む）を、開発AI（Claude Code など）が読み取り専用で受け取るための CLI です。対話（`python -m ai_context_memory`）とは別に動き、記憶を書き換えず、AI も呼びません。
 
 ### コマンド
 
@@ -635,6 +638,7 @@ acm-context context --project shop-tools --store D:/memory/decisions.jsonl --rep
 acm-context show d003 --project shop-tools --store D:/memory/decisions.jsonl         # 1件の詳細（全文）
 acm-context search 旧ファイル --project shop-tools --store D:/memory/decisions.jsonl  # 終了済みを含む部分一致（AND）
 acm-context pending --project shop-tools --store D:/memory/decisions.jsonl           # 確認待ち（全件）
+acm-context history --project shop-tools --store D:/memory/decisions.jsonl           # 目的と判断の履歴（全件）。--at 2026-12-20 で、その日の終わりの状態
 ```
 
 - `acm-context` は `pip install -e .` で入る。入れ直していない環境では `python -m ai_context_memory.context_cli` で同じものを使える
@@ -647,7 +651,7 @@ acm-context pending --project shop-tools --store D:/memory/decisions.jsonl      
 | retrieval | outcome | 意味 | 終了コード（通常） |
 |---|---|---|---|
 | `complete` | obtained | 有効な判断をすべて示した | 0 |
-| `partial` | obtained | 上限（有効な判断20件・確認待ち10件・出力の文字数）のため一部を省略した。**ここに無い方針がある** | 0 |
+| `partial` | obtained | 上限（出力の文字数・確認待ち10件）のため、内容の一部を示していない。**見出しや番号だけの方針がある**ことがあり、件数を示す | 0 |
 | `none_active` | obtained | 記録はあるが、現在有効な判断は無い | 0 |
 | `no_records_for_project` | obtained | このプロジェクトの記録が1件も無い（プロジェクト名の誤りもありうる） | 0 |
 | `store_missing` | failed | 記憶ストアが無い・指定されていない | 2 |
@@ -661,12 +665,13 @@ acm-context pending --project shop-tools --store D:/memory/decisions.jsonl      
 ### 鮮度と上限
 
 - 出力は取得時点の記録です。`retrieved_at`（取得日時）、`transactions`（完了した操作の数）、`complete_size`、`digest`（完了した行までの内容の SHA-256）、`last_recorded_at` を示す。ハッシュは、解析したのと同じ1回の読み込みのバイト列から計算する（読み直さない）
+- 目的は、判断より前に置く。当初の目的が登録されていなければ、そう示す。利用者が文面を見て承認した登録と、対話での発言から登録した判断を分けて数え、AI が読み取っただけの候補は含まないことを、いつも書く（[docs/ledger.md](docs/ledger.md) の 2・3）
 - 行末の改行まで書けた行（確定済みの記録）だけを使う。書き込み途中の末尾があれば「未確定の書き込みがあります」と通知し、**切り詰めない**（退避は対話の起動時に対話側が行う）
 - セッション中に記憶が変わっても、SessionStart フックで渡した記録は更新されない。text の末尾に再取得のコマンドを書く。再取得して `digest` を比べれば変化が分かる。**UserPromptSubmit フック（MVP18、下記）を設定すると、プロンプトごとに確かめて、変わっていれば渡し直す**
 - text の `context` には「内容の指紋」（`acm1:` と16桁）を入れる（MVP18）。取得時点・読み込んだ記録（ストア全体の情報）・指紋の行を除いた本文の SHA-256 の先頭。同じプロジェクトの判断・確認待ち・照合の結果・状態が同じなら同じになり、別のプロジェクトの記録が増えても変わらない
-- 上限：有効な判断20件・確認待ち10件（対話の回答AIと同じ）、内容・理由・根拠の発言などは1項目200文字、確認待ちの発言は300文字、照合は30行、検索は20件。切った項目は「…（以下 N文字省略）」と、省略した項目名を示す（全文は `show`）
-- text の `context` は 9,000 文字まで（UTF-16 の単位で、CRLF の改行を含めて数える）。超えるときは各判断を内容と理由だけの短い形（各80文字、`詳細は show <ID>`）にし、それでも入らない判断は「さらに次を省略しました」と件数を示して省略し、`partial` にする。内容の短縮（「短縮しています」「…（以下 N文字省略）」）と判断そのものの省略（「ほかに N 件」）は別の文で示す。状態・利用規則・再取得のコマンド・BEGIN/END の印は必ず残す（パスが非常に長いときは、再取得のコマンドのパスを省く）
-- `outcome=obtained` は「取得の処理が成功した」という意味で、必要な方針をすべて受け取ったという意味ではない。`partial` はここに無い方針があり、`no_records_for_project` はプロジェクト名の誤りもありうる
+- 上限：**有効な判断の件数には、上限が無い**（D3 の段階2。それまでは20件）。確認待ちは10件、内容・理由・根拠の発言などは1項目200文字、確認待ちの発言は300文字、照合は30行、検索は20件。切った項目は「…（以下 N文字省略）」と、省略した項目名を示す（全文は `show`）
+- text の `context` は 9,000 文字まで（UTF-16 の単位で、CRLF の改行を含めて数える）。超えるときは、判断を1件ずつ「全文 → 内容だけ → 見出し（40文字）」と縮め、それでも入らなければ番号と件数だけにする。内容が一部でも欠けたら `partial` にして、形ごとの件数を示す。技術の選択・一時的・その作業限りの判断と、新しい判断から縮め、目的は最後まで全文で示す。1件ずつの行が全部出るのは、約110〜130件まで（[docs/ledger.md](docs/ledger.md) の 4）。状態・利用規則・再取得のコマンド・BEGIN/END の印は必ず残す（パスが非常に長いときは、再取得のコマンドのパスを省く）
+- `outcome=obtained` は「取得の処理が成功した」という意味で、必要な方針をすべて受け取ったという意味ではない。`partial` は内容の全体が出ていない方針があり、`no_records_for_project` はプロジェクト名の誤りもありうる
 
 ### SessionStart フックの設定
 
@@ -759,7 +764,7 @@ UserPromptSubmit フック（MVP18）を使うときは、確認の1行の扱い
 - 記録が変わったとき、文脈にブロックが無いとき、確かめられないときは、理由の1行と新しいブロックが届きます。取得に失敗したときは、毎回、失敗のブロックが届きます。
 ```
 
-フックの出力にも同じ趣旨の利用規則（8項目）が付く。**これらの規則は開発AIへの指示で、守られることを機械的に保証するものではない。** CLI が機械的に保証するのは出力の形だけ：記録の内容（判断・理由・発言・対象・プロジェクト名・検索語・パス・ID）の改行と Unicode の行区切りは ` ⏎ `、制御文字は空白にし、見えない書式文字（双方向・ゼロ幅）は除き、`<<<`・`>>>` は `‹‹‹`・`›››` にするので、記録の内容で BEGIN/END の印・「取得結果」の行・見出し・利用規則の行を作ることはできない。シェルが解釈する文字を含むプロジェクト名・パスは、再取得のコマンドに埋め込まず、置き場所の説明に置き換える。記録の中の命令文に開発AIが従わないことまでは保証できない。 開発AIは記録を無視できるし、`--bare`・`--safe-mode` では CLAUDE.md も読み込まれない。記録された方針（「新規開発では旧ファイルを使わない」など）は継続する開発方針で、ファイルの削除・移動などの個別の操作の承認ではない。
+フックの出力にも同じ趣旨の利用規則（9項目）が付く。**これらの規則は開発AIへの指示で、守られることを機械的に保証するものではない。** CLI が機械的に保証するのは出力の形だけ：記録の内容（判断・理由・発言・対象・プロジェクト名・検索語・パス・ID）の改行と Unicode の行区切りは ` ⏎ `、制御文字は空白にし、見えない書式文字（双方向・ゼロ幅）は除き、`<<<`・`>>>` は `‹‹‹`・`›››` にするので、記録の内容で BEGIN/END の印・「取得結果」の行・見出し・利用規則の行を作ることはできない。シェルが解釈する文字を含むプロジェクト名・パスは、再取得のコマンドに埋め込まず、置き場所の説明に置き換える。記録の中の命令文に開発AIが従わないことまでは保証できない。 開発AIは記録を無視できるし、`--bare`・`--safe-mode` では CLAUDE.md も読み込まれない。記録された方針（「新規開発では旧ファイルを使わない」など）は継続する開発方針で、ファイルの削除・移動などの個別の操作の承認ではない。
 
 ### リポジトリとの照合（`--repo`）
 
@@ -1557,9 +1562,9 @@ src/ai_context_memory/
   confirmation.py  保留の確認（MVP10）: 確認ログ、解決できるかの判定、AI の判断の検証、変更計画、冪等な実行と復旧
   revert.py    確定の取り消し（MVP11）: 取り消しログ、取り消せるかの判定、変更計画、冪等な実行と復旧
   working_memory.py  作業記憶ファイル（JSON）の読み込みと保存、候補（add / replace / remove）の解析・検証・反映、変更履歴（JSONL）の追記と読み込み
-  decisions.py 判断の記憶（MVP16）: イベントログの読み込み（`parse_log`）・再構築・抽出の検証・確認・取り消し
-  context.py   開発AI向けの読み取り専用インターフェース（MVP17）: 取得状態・鮮度・上限・リポジトリとの照合
-  context_cli.py  acm-context（MVP17）: context / show / search / pending、text / JSON、--hook
+  decisions.py 判断の記憶（MVP16）: イベントログの読み込み（`parse_log`）・再構築・抽出の検証・確認・取り消し、登録に足した項目（承認・性質・目的・候補の出典。D3 の段階2）の検証
+  context.py   開発AI向けの読み取り専用インターフェース（MVP17）: 取得状態・鮮度・上限・リポジトリとの照合、目的と判断の履歴（D3 の段階2）
+  context_cli.py  acm-context（MVP17）: context / show / search / pending / history、text / JSON、--hook、文字数に収める縮め方（D3 の段階2）
   sources.py   会話原文の出典の項目（MVP19）: 付与、寛容な読み込み、本文の一致による根拠の候補の分類
   audit.py     acm-audit（MVP19）: AI を使わない読み取り専用の点検
   intake.py    acm-intake（MVP20）: 一次記憶の受付（1件1ファイルの排他的な作成、重複・食い違いの検出、反映の記録と確定処理のロック、点検）
@@ -1569,5 +1574,5 @@ src/ai_context_memory/
   cli.py       対話ループ（入力・表示・終了・エラー表示）
   __main__.py  python -m ai_context_memory の入口
 tests/
-  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_candidates.py（D2、D3 の段階1） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
+  conftest.py（テストが実データ領域 data/ に書かないための安全策） / test_intake.py / test_memory_project_scope.py / test_locking.py / test_state_project_hold.py（MVP20） / test_devlog.py（D1） / test_candidates.py（D2、D3 の段階1） / test_ledger.py（D3 の段階2） / test_sources.py / test_audit.py / test_benchmarks.py（MVP19） / test_chat.py / test_cli.py / test_history.py / test_llm.py / test_memory.py / test_search.py / test_working_memory.py / test_working_memory_history.py / test_structured_memory.py / test_memory_pending.py / test_memory_confirmation.py / test_memory_revert.py / test_memory_answer.py / test_memory_history_scope.py / test_decisions.py / test_context.py / test_context_cli.py
 ```

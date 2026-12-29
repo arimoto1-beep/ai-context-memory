@@ -26,6 +26,17 @@
 - recorded_at / updated_at / イベントの timestamp: この記憶に登録・変更した日時
 - effective_text: 判断が現実に有効になる時期について、発言にあった表現（「来月から」など）。正規化はしない。
   発言に無ければ null。発言日時や登録日時を、現実に判断が有効になった日時として扱わない
+
+登録に足した項目（MVP23 の D3。形と意味は docs/ledger.md）:
+- mode・presented・approval_input: 人が、見せた文面（presented）に入力（approval_input）で承認した登録。無ければ、これまでどおり、
+  対話での利用者の発言から登録した判断（承認の操作の記録が無いだけで、未承認という意味ではない）
+- kind: 判断か、目的か。目的も同じログに置く（取り消し・置き換え・過去の時点の復元を、そのまま使うため）
+- nature・nature_basis: 方針の性質（恒久的な設計方針・現時点の技術選択など）と、その根拠の引用
+- purpose: 目的の区分・関係する目的・対象の時期の表現
+- candidate: 会話から AI が読み取った候補を、人が承認したときの出典（候補の ID・引用・AI の元の文）。新しい判断の無い変更（終了）では、
+  確認待ち（propose）のイベントに、同じ形で書く
+**どの項目も無い行は、これまでの記録のまま読む**（書き換えない）。足した項目のある行は、前の版のコードでも読める（項目は無視され、
+目的は判断の1つに見える）。AI の読み取りだけで、目的や候補が登録されることはない（人の承認の無い行は、矛盾として読まない）
 """
 
 import hashlib
@@ -34,6 +45,7 @@ import os
 import re
 from pathlib import Path
 
+from . import sources
 from .memory import strip_code_fence
 from .search import normalize
 from .structured_memory import PartialWriteError, StructuredMemoryError, _recover_json, append_text
@@ -84,6 +96,37 @@ LEGACY_EVENTS = (EVENT_ADD, EVENT_CHANGE, EVENT_PROPOSE, EVENT_REVERT)  # MVP21 
 MODE_AUTO = "auto"
 MODE_CONFIRMED = "confirmed"
 
+# 登録したものの種類（add の kind）。無ければ判断
+KIND_DECISION = "decision"
+KIND_PURPOSE = "purpose"
+KIND_LABELS = {KIND_DECISION: "判断", KIND_PURPOSE: "目的"}
+# 方針の性質（add の nature）。無ければ「記録なし」で、unknown（決められなかった）とは別のもの
+NATURE_DURABLE, NATURE_STANDING, NATURE_TECHNOLOGY = "durable", "standing", "technology"
+NATURE_INTERIM, NATURE_TASK_ONLY, NATURE_UNKNOWN = "interim", "task_only", "unknown"
+NATURES = {
+    NATURE_DURABLE: "恒久的な設計方針",
+    NATURE_STANDING: "継続的な運用方針",
+    NATURE_TECHNOLOGY: "現時点の技術選択",
+    NATURE_INTERIM: "一時的な運用方針",
+    NATURE_TASK_ONLY: "その作業限り",
+    NATURE_UNKNOWN: "不明",
+}
+# 目的の区分（add の purpose の role）
+ROLE_INITIAL = "initial"  # 当初の目的。利用者が自分で書いて登録する。1つのプロジェクトに1つ
+ROLE_ADDS = "adds"  # 前の目的も有効なまま、目的を足した
+ROLE_EMPHASIS = "emphasis"  # 前の目的も有効なまま、重点・優先順位を変えた
+ROLE_REPLACES = "replaces"  # 前の目的は、もう目指さない
+ROLE_RESTATES = "restates"  # 前の目的の言い直し（中身は同じか、誤りの訂正）
+PURPOSE_ROLES = {
+    ROLE_INITIAL: "当初の目的",
+    ROLE_ADDS: "目的の追加",
+    ROLE_EMPHASIS: "重点の変更",
+    ROLE_REPLACES: "目的の置き換え",
+    ROLE_RESTATES: "目的の言い直し",
+}
+# 前の目的を終わらせる区分と、そのときの変更の操作。確認待ちで登録し、変更の確定で有効になる
+ROLE_OPERATIONS = {ROLE_REPLACES: OP_REPLACE, ROLE_RESTATES: OP_CORRECT}
+
 PROPOSAL_OPEN = "open"
 PROPOSAL_RESOLVED = "resolved"
 PROPOSAL_REJECTED = "rejected"  # MVP22: 却下された（確定しない。対象の判断は有効のまま）
@@ -94,7 +137,7 @@ PROPOSAL_ID_PATTERN = re.compile(r"dp\d+")
 REVERT_ID_PATTERN = re.compile(r"dr\d+")
 REJECT_ID_PATTERN = re.compile(r"dj\d+")
 
-# 回答AI・抽出AIへ渡す上限
+# 対話の回答AI・抽出AIへ渡す上限（select_for_prompt）。開発AI への受け渡し（context.py）では、有効な判断の件数に上限を設けない
 MAX_ACTIVE_DECISIONS = 20  # 現在有効な判断
 MAX_PENDING_ITEMS = 10  # 確認待ちの判断と確認待ちの変更
 MAX_PAST_DECISIONS = 10  # 終了・置き換え・訂正された判断
@@ -247,10 +290,112 @@ def _require(condition, message):
         raise DecisionError(f"判断の記憶の内容に矛盾があります: {message}")
 
 
+def _filled(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _one_of(value, names):
+    return isinstance(value, str) and value in names
+
+
+def _is_quote(value):
+    """会話の発言からの抜き出し {utterance_id, quote, start, end} の形か。位置は、発言の本文の中の文字の番号。"""
+    return (isinstance(value, dict) and _filled(value.get("utterance_id")) and _filled(value.get("quote"))
+            and all(type(value.get(k)) is int for k in ("start", "end"))
+            and 0 <= value["start"] and value["end"] - value["start"] == len(value["quote"]))
+
+
+def _check_candidate(event):
+    """候補の出典（candidate）の形と、根拠の発言（evidence）との一致を確かめる。引用が発言にあるかは、点検（audit）で確かめる。"""
+    candidate = event["candidate"]
+    _require(isinstance(candidate, dict)
+             and all(_filled(candidate.get(k)) for k in ("id", "session_id", "utterance_id", "event", "statement"))
+             and _one_of(candidate.get("kind"), KIND_LABELS)
+             and re.fullmatch("[0-9a-f]{64}", str(candidate.get("content_sha256"))), "候補の出典（candidate）")
+    said, pointed = candidate.get("evidence"), candidate.get("ai")
+    _require(isinstance(said, list) and said and isinstance(pointed, list) and all(map(_is_quote, said + pointed)), "候補の引用")
+    # 表示に使う根拠の発言（evidence）が、出典を確かめられる引用と食い違わないようにする
+    _require(event.get("evidence") == "\n".join(q["quote"] for q in said), "候補の引用と、根拠の発言（evidence）")
+
+
+def _registration(event, decisions):
+    """登録のイベントに足した項目（D3）を確かめ、判断に持たせる項目を返す。無い項目は、これまでの記録として読む。
+
+    人の承認（mode が confirmed で、見せた文面と入力がある）の無い行には、目的と候補の出典を認めない。AI の読み取りが、承認を経ずに
+    入った形を、正しい記録として読まないため。
+    """
+    mode, kind = event.get("mode"), event.get("kind") or KIND_DECISION
+    approved = mode == MODE_CONFIRMED
+    _require(mode is None or _one_of(mode, (MODE_AUTO, MODE_CONFIRMED)), "登録のしかた（mode）")
+    _require(_one_of(kind, KIND_LABELS), "登録したものの種類（kind）")
+    for key in ("presented", "approval_input"):
+        _require(_filled(event.get(key)) if approved else event.get(key) is None, f"承認した登録の、見せた文面と入力（{key}）")
+
+    candidate, nature, basis = event.get("candidate"), event.get("nature"), event.get("nature_basis")
+    if candidate is not None:
+        _require(approved, "候補からの登録に、人の承認がありません")
+        _check_candidate(event)
+    _require(nature is None or (kind == KIND_DECISION and _one_of(nature, NATURES)), "方針の性質（nature）")
+    # 根拠の引用は、候補と同じ会話（candidate の session_id）の発言からのもの
+    _require(basis is None or (nature is not None and candidate is not None and _is_quote(basis)), "方針の性質の根拠（nature_basis）")
+
+    purpose = event.get("purpose")
+    _require((purpose is not None) == (kind == KIND_PURPOSE), "目的の区分（purpose）")
+    if purpose is not None:
+        _require(approved, "目的の登録に、人の承認がありません")
+        _require(isinstance(purpose, dict) and _one_of(purpose.get("role"), PURPOSE_ROLES), "目的の区分（purpose の role）")
+        role, related, about = purpose["role"], purpose.get("related"), purpose.get("about_time")
+        _require(about is None or _filled(about), "目的の、対象の時期の表現（about_time）")
+        _require(isinstance(related, list) and all(
+            isinstance(k, str) and k in decisions and decisions[k]["kind"] == KIND_PURPOSE and decisions[k]["project"] == event.get("project")
+            for k in related), "関係する目的（related）")
+        if role == ROLE_INITIAL:
+            _require(not related and candidate is None, "当初の目的は、利用者が自分で書いたものだけです")
+            _require(initial_purpose(decisions, event.get("project")) is None, "当初の目的が重複")
+        _require(role not in ROLE_OPERATIONS or related, "置き換え・言い直しの、前の目的（related）")
+        _require((event["status"] == STATUS_PENDING) == (role in ROLE_OPERATIONS), "目的の、登録時の状態")
+    return {
+        "kind": kind,
+        "nature": nature,
+        "nature_basis": basis,
+        "purpose": purpose,
+        "candidate": candidate,
+        "mode": mode,
+        "presented": event.get("presented"),
+        "approval_input": event.get("approval_input"),
+        "approved_by": event.get("change_id") if approved else None,  # 人が文面を見て承認した操作（登録か、確認した変更）の ID
+    }
+
+
+def initial_purpose(decisions, project):
+    """そのプロジェクトの当初の目的。置き換え・言い直し・終了の後も、当初の目的として返す。登録を取り消したものは除く。無ければ None。"""
+    for decision in decisions.values():
+        if (decision["kind"] == KIND_PURPOSE and decision["purpose"]["role"] == ROLE_INITIAL
+                and decision["project"] == project and decision["status"] != STATUS_REVERTED):
+            return decision
+    return None
+
+
+def name_of(decision):
+    """利用者に見せる呼び名（「判断 d001」「目的 d011」）。"""
+    return f"{KIND_LABELS[decision['kind']]} {decision['id']}"
+
+
+def events_until(events, moment):
+    """その日時までに書いた記録のイベント。ログは書いた順に並ぶので、後の日時の記録が最初に現れた所で切る。moment が None なら全部。"""
+    found = []
+    for event in events:
+        recorded = sources.parse_time(event.get("timestamp"))
+        if moment is not None and recorded is not None and recorded > moment:
+            break
+        found.append(event)
+    return found
+
+
 def replay(events):
     """イベントを古い順に適用して、状態 {decisions, proposals, changes, reverts} を返す。矛盾があれば DecisionError。
 
-    decisions は id → 判断（登録順）。proposals は id → 確認待ちの変更。changes は変更 ID → 登録・変更のイベント。
+    decisions は id → 判断と目的（登録順）。proposals は id → 確認待ちの変更。changes は変更 ID → 登録・変更のイベント。
     """
     decisions = {}
     proposals = {}
@@ -288,6 +433,7 @@ def replay(events):
                 "end": None,  # 終了・置き換え・訂正の内容（理由となった発言など）
                 "last_change": event.get("change_id"),
                 "change_ids": [event.get("change_id")],
+                **_registration(event, decisions),
             }
             _record_change(changes, event)
         elif kind == EVENT_PROPOSE:
@@ -297,6 +443,8 @@ def replay(events):
             _require(event.get("target_decision_id") in decisions, "確認待ちの対象の判断")
             if event["operation"] != OP_END:
                 _require(event.get("new_decision_id") in decisions, "確認待ちの新しい判断")
+            if event.get("candidate") is not None:
+                _check_candidate(event)
             proposals[event["proposal_id"]] = {**event, "status": PROPOSAL_OPEN, "resolved_by": None}
         elif kind == EVENT_CHANGE:
             operation = event.get("operation")
@@ -308,6 +456,9 @@ def replay(events):
             if operation != OP_END:
                 _require(new is not None, "変更の新しい判断")
                 _require(new["status"] in (STATUS_ACTIVE, STATUS_PENDING), "新しい判断の状態")
+                # 逆（判断が目的を置き換えた記録）は、種類を知らない前の版のコードが書きえたので、書く側（proposal_problem）で止める
+                _require(new["kind"] != KIND_PURPOSE or (ROLE_OPERATIONS.get(new["purpose"]["role"]) == operation
+                                                         and target["id"] in new["purpose"]["related"]), "目的の区分と、変更の操作・対象")
             target["status"] = RESULT_STATUS[operation]
             target["end"] = {
                 "operation": operation,
@@ -331,6 +482,8 @@ def replay(events):
                 new["updated_at"] = event.get("timestamp")
                 new["last_change"] = event.get("change_id")
                 new["change_ids"].append(event.get("change_id"))
+                if event.get("mode") == MODE_CONFIRMED and not new["approved_by"]:
+                    new["approved_by"] = event.get("change_id")  # 確認の文面には、新しい判断の内容も示している
                 target["superseded_by"] = new["id"]
             if event.get("proposal_id"):
                 proposal = proposals.get(event["proposal_id"])
@@ -364,6 +517,8 @@ def replay(events):
                 decision = decisions.get(decision_id)
                 _require(decision is not None, "取り消しで戻す判断")
                 decision.update(before)
+                if decision["approved_by"] == event["change_id"]:
+                    decision["approved_by"] = None  # 確認した変更ごと取り消した。新しい判断は、また確認待ちになる
                 decision["updated_at"] = event.get("timestamp")
                 decision["last_change"] = event.get("revert_id")
                 decision["change_ids"].append(event.get("revert_id"))
@@ -444,6 +599,8 @@ def proposal_problem(state, proposal):
         if new is None or new["status"] != STATUS_PENDING:
             status = STATUS_LABELS.get(new["status"], "不明") if new else "不明"
             return f"新しい判断 {proposal['new_decision_id']} は確認待ちではありません（{status}）"
+        if new["kind"] != target["kind"]:
+            return f"{name_of(target)} を {name_of(new)} で{OPERATION_LABELS[proposal['operation']]}することはできません（種類が違います）"
     return None
 
 
@@ -506,9 +663,10 @@ def describe_rejection(state, proposal):
     target = state["decisions"].get(proposal["target_decision_id"])
     lines = [f"発言（全文）: {proposal.get('utterance') or proposal.get('evidence')}"]
     operation = OPERATION_LABELS[proposal["operation"]]
-    action = f"確認待ち {proposal['proposal_id']}（判断 {proposal['target_decision_id']} の{operation}）を却下します"
+    named = name_of(target) if target is not None else f"判断 {proposal['target_decision_id']}"
+    action = f"確認待ち {proposal['proposal_id']}（{named} の{operation}）を却下します"
     if target is not None:
-        action += f"。判断 {target['id']}「{target['statement']}」は{STATUS_LABELS.get(target['status'], '不明')}のまま変えません"
+        action += f"。{named}「{target['statement']}」は{STATUS_LABELS.get(target['status'], '不明')}のまま変えません"
     if proposal.get("new_decision_id"):
         new = state["decisions"][proposal["new_decision_id"]]
         action += f"。確認待ちの新しい判断 {new['id']}「{new['statement']}」は、有効にしないまま閉じます"
@@ -719,6 +877,10 @@ def plan_extraction(state, project, candidates, user_text, recent_texts, uttered
             elif target["id"] in touched:
                 warnings.append(f"判断の候補を保存しませんでした: 同じ発言に判断 {target['id']} の変更が複数あります")
                 continue
+            elif target["kind"] == KIND_PURPOSE and operation != OP_END:
+                # 新しい目的の区分は、利用者が決める。AI の候補を「判断」として登録し、目的と置き換えることはしない
+                warnings.append(f"判断の候補を保存しませんでした: {name_of(target)} の{OPERATION_LABELS[operation]}は、発言からは受け付けません")
+                continue
         if operation != OP_END and not statement:
             warnings.append("判断の候補を保存しませんでした: 判断の内容（statement）がありません")
             continue
@@ -864,11 +1026,11 @@ def describe_proposal(state, proposal):
     if proposal.get("context_evidence"):
         lines.append(f"対象の特定に使った引用: {proposal['context_evidence']}")
     if proposal["operation"] == OP_END:
-        action = f"判断 {target['id']}「{target['statement']}」を終了します"
+        action = f"{name_of(target)}「{target['statement']}」を終了します"
     else:
         new = state["decisions"][proposal["new_decision_id"]]
         verb = "置き換えます" if proposal["operation"] == OP_REPLACE else "誤りだったとして訂正します"
-        action = f"判断 {target['id']}「{target['statement']}」を、{new['id']}「{new['statement']}」で{verb}"
+        action = f"{name_of(target)}「{target['statement']}」を、{new['id']}「{new['statement']}」で{verb}"
     lines.append(f"実行する内容: {action}（{target['id']} の内容・理由・根拠は記録に残ります。ほかの判断は変えません）")
     for check in proposal.get("checks") or []:
         lines.append(f"確認の参考: {check}")
@@ -879,13 +1041,13 @@ def describe_proposal(state, proposal):
 def describe_revert(state, change_id):
     change = state["changes"][change_id]
     if change["event"] == EVENT_ADD:
-        return f"判断 {change['decision_id']}「{change['statement']}」の登録を取り消します（記録は残ります）"
+        return f"{name_of(state['decisions'][change['decision_id']])}「{change['statement']}」の登録を取り消します（記録は残ります）"
     target = state["decisions"][change["target_decision_id"]]
-    text = f"判断 {target['id']}「{target['statement']}」の{OPERATION_LABELS[change['operation']]}を取り消し、有効に戻します"
+    text = f"{name_of(target)}「{target['statement']}」の{OPERATION_LABELS[change['operation']]}を取り消し、有効に戻します"
     if change.get("new_decision_id"):
         new = state["decisions"][change["new_decision_id"]]
         was = "確認待ちに戻します" if change.get("new_status_before") == STATUS_PENDING else "有効のまま残します"
-        text += f"。新しい判断 {new['id']}「{new['statement']}」は{was}"
+        text += f"。新しい{name_of(new)}「{new['statement']}」は{was}"
     if change.get("proposal_id"):
         text += f"。確認待ち {change['proposal_id']} は未確認に戻ります"
     return text

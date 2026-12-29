@@ -38,7 +38,7 @@ import sys
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from itertools import groupby
 from pathlib import Path
 
@@ -62,14 +62,12 @@ SETTINGS = {EXTRACT: ("backend", "model", "effort", "max_chars", "context_chars"
 BACKENDS = ("claude-cli",)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # claude 2.1.358 の --effort
 
-DECISION, PURPOSE = "decision", "purpose"
-KIND_LABELS = {DECISION: "判断", PURPOSE: "目的"}
+DECISION, PURPOSE, KIND_LABELS = dm.KIND_DECISION, dm.KIND_PURPOSE, dm.KIND_LABELS  # 判断のログの kind と同じ名前
 LEVELS = {"project": "プロジェクト全体", "task": "個別の作業"}
 # 判断の性質。検討の状態・承認の状態・当てはまる範囲とは別のもので、状態の計算には使わない
-DURABLE, STANDING, TASK_ONLY, UNKNOWN = "durable", "standing", "task_only", "unknown"
-NATURES = {DURABLE: "恒久的な設計方針", STANDING: "継続的な運用方針", "technology": "現時点の技術選択", "interim": "一時的な運用方針",
-           TASK_ONLY: "その作業限り", UNKNOWN: "不明"}
-LASTING = (DURABLE, STANDING, "technology", "interim")  # その作業の後も続く方針
+NATURES = dm.NATURES  # 判断のログの nature と同じ名前
+DURABLE, STANDING, TASK_ONLY, UNKNOWN = dm.NATURE_DURABLE, dm.NATURE_STANDING, dm.NATURE_TASK_ONLY, dm.NATURE_UNKNOWN
+LASTING = (DURABLE, STANDING, dm.NATURE_TECHNOLOGY, dm.NATURE_INTERIM)  # その作業の後も続く方針
 EVENT_LABELS = {"raise": "検討", "defer": "保留", "decide": "決定", "change": "変更", "decline": "却下", "withdraw": "取り消し",
                 "affirm": "維持", "unclear": "不明"}
 SKIP_REASONS = ("instruction", "question", "report", "quote", "misdirected")
@@ -418,22 +416,18 @@ class Ledger:
             raise CandidateError(str(e)) from e
 
     def at(self, moment=None):
-        """その日時までに登録された、このプロジェクトの判断（登録そのものを取り消したものを除く）。"""
-        events = []
-        for event in self.events:
-            recorded = sources.parse_time(event.get("timestamp"))
-            if moment is not None and recorded is not None and recorded > moment:
-                break
-            events.append(event)
-        return [d for d in dm.project_decisions(dm.replay(events), self.project) if d["status"] != dm.STATUS_REVERTED]
+        """その日時までに登録された、このプロジェクトの判断と目的（登録そのものを取り消したものを除く）。"""
+        state = dm.replay(dm.events_until(self.events, moment))
+        return [d for d in dm.project_decisions(state, self.project) if d["status"] != dm.STATUS_REVERTED]
 
     def timeline(self, moment=None):
-        """登録済みの判断を、できごとと同じ形にする。(できごとのリスト, 終了のリスト)。"""
+        """登録済みの判断と目的を、できごとと同じ形にする。(できごとのリスト, 終了のリスト)。台帳の目的は、どれもプロジェクト全体のもの。"""
         events, ends, unknown = [], [], datetime(1970, 1, 2, tzinfo=timezone.utc)  # 日時の記録が無い登録は、最も古いものとして並べる
         for number, d in enumerate(self.at(moment)):
             at = sources.parse_time(d["uttered_at"]) or sources.parse_time(d["recorded_at"]) or unknown
             event = "raise" if d["status"] in (dm.STATUS_PENDING, dm.STATUS_REJECTED) else "decide"  # 確認待ちは、決定ではない
-            events.append(Event(d["id"], DECISION, event, d["statement"], at, (at, "", number, 0), registered=d))
+            events.append(Event(d["id"], d["kind"], event, d["statement"], at, (at, "", number, 0), registered=d,
+                                level="project" if d["kind"] == PURPOSE else None))
             if d["status"] in self.ENDS:
                 changed = sources.parse_time(d["updated_at"]) or at
                 ends.append(End(d["id"], self.ENDS[d["status"]], d["superseded_by"], (changed, "~", number, 0)))
@@ -510,7 +504,13 @@ def _mark(texts):
 
 
 def _registered_lines(decisions):
-    return [f"{d['id']}（{dm.STATUS_LABELS[d['status']]}）{_one_line(d['statement'])}" for d in decisions] or ["（なし）"]
+    """登録済みの判断の行。目的には「目的」と付ける（判断だけのうちは、渡す文字列は変わらない）。"""
+    return [f"{d['id']}（{_registered_label(d)}）{_one_line(d['statement'])}" for d in decisions] or ["（なし）"]
+
+
+def _registered_label(decision):
+    """登録済みのものの、判断のログでの状態。目的なら、そう分かるようにする。"""
+    return "目的・" * (decision.get("kind") == PURPOSE) + dm.STATUS_LABELS[decision["status"]]
 
 
 def extract_input(before, body, decisions):
@@ -1598,7 +1598,7 @@ def _origin(event):
 def _state_label(topic, events):
     """項目の状態の名前。登録済みの判断では、判断のログでの状態。"""
     registered = events[topic.id].registered
-    return dm.STATUS_LABELS[registered["status"]] if registered else STATE_LABELS[topic.state]
+    return _registered_label(registered) if registered else STATE_LABELS[topic.state]
 
 
 def _standing(origin, label, notes):
@@ -1612,7 +1612,8 @@ def _standing(origin, label, notes):
 
 def event_json(event):
     if event.registered:
-        return {"id": event.id, "origin": LEDGER, "registered": True, "statement": event.statement, "status": event.registered["status"],
+        return {"id": event.id, "origin": LEDGER, "registered": True, "kind": event.kind, "statement": event.statement,
+                "status": event.registered["status"],
                 "at": event.at.isoformat(), "recorded_at": event.registered["recorded_at"]}
 
     def quote(q):
@@ -1789,6 +1790,19 @@ def list_topics(book, as_of=None):
     return items, untouched, events
 
 
+def initial_purpose(book, as_of=None):
+    """判断のログに登録された当初の目的（置き換え・言い直しの後も、当初の目的として示す）。無ければ None。"""
+    found = dm.initial_purpose({d["id"]: d for d in book.ledger.at(as_of)}, book.project)
+    return found and {k: found[k] for k in ("id", "statement", "status", "recorded_at", "superseded_by")}
+
+
+def _purpose_line(initial):
+    if not initial:
+        return NO_INITIAL_PURPOSE
+    return (f"当初の目的：{initial['id']}（{dm.STATUS_LABELS[initial['status']]}）「{_one_line(initial['statement'])}」"
+            f"（{initial['recorded_at']} に、利用者が書いて登録したもの）")
+
+
 SECTIONS = (
     (f"{ORIGIN_LABELS[LEDGER]}のうち、会話で触れたもの", lambda i: i["origin"] == LEDGER),
     *((f"{ORIGIN_LABELS[READING]}：{title}", belongs) for title, belongs in (
@@ -1834,7 +1848,7 @@ def _tally_lines(counts, misdirected):
             f"（status。うち、何も読み取っていないもの {sum(not m['read'] for m in misdirected)} 件）"]
 
 
-def _list_lines(summary, items, every, untouched, events, as_of, states):
+def _list_lines(summary, items, every, untouched, events, as_of, states, initial):
     """items: 示す項目。every: 状態で絞り込む前の全部（変わった後の状態のために出ない項目も、件数では黙って除かない）。"""
     moved = sum(bool(i["by"]) and i["stage"] in (1, 2, 3) for i in every)
     lines = [NOT_REVIEWED, *_summary_lines(summary), "一覧に無いことは、決まっていないことを意味しません", *_tally_lines(tally(every, events), summary["misdirected"]),
@@ -1847,7 +1861,7 @@ def _list_lines(summary, items, every, untouched, events, as_of, states):
              f"①〜③に {moved} 件{'（絞り込みで出していないものを含む）' * bool(states)}。はじめからそう読まれた項目は、必ず見るものでなければ④です"]
     if as_of:
         lines.append(f"{_local(as_of)} の時点（いまの読み取りで見た、その時点の状態。読み直すと変わることがあります）")
-    lines.append(NO_INITIAL_PURPOSE)
+    lines.append(_purpose_line(initial))
     lines.append(f"会話で触れていない登録済みの判断 {untouched} 件" + (f"／絞り込み：{'・'.join(STATE_LABELS[s] for s in states)}" if states else ""))
     rest = list(items)
     for title, belongs in SECTIONS:
@@ -1892,7 +1906,7 @@ def review(book):
     shown = {k for m in must for r in m["readings"] for k in (*r["topics"], *r["registered"])}
     shown |= {k for r in related for k in (r["registered"], *r["topics"])} | {k for r in loose for k in r["topics"]}
     used = {k for i in shown for k in (*by_id[i]["events"], *by_id[i]["about"], *(n["event"] for n in by_id[i]["notes"]))}
-    data = {"notice": NOT_REVIEWED, "initial_purpose": None, "summary": book.summary(), "counts": tally(items, events),
+    data = {"notice": NOT_REVIEWED, "initial_purpose": initial_purpose(book), "summary": book.summary(), "counts": tally(items, events),
             "must": must, "related": related, "loose": loose,
             "topics": [by_id[k] for k in in_order(shown)], "events": [event_json(events[k]) for k in in_order(used)]}
     return data, events
@@ -1918,7 +1932,7 @@ def _review_lines(data, events):
             f"- [{UNREVIEWED}] {EVENT_LABELS[event.event]} {_said(event)}",
             *(f"  AI が、{k}「{topics[k]['statement']}」の中にまとめています（人は未確認）" for k in places), *(f"  [印] {FLAG_LABELS[f]}" for f in event.flags)]
         return [head, *why, *_source_lines(event), *rest]
-    lines = [data["notice"], *_summary_lines(data["summary"]), *_tally_lines(counts, data["summary"]["misdirected"]), NO_INITIAL_PURPOSE,
+    lines = [data["notice"], *_summary_lines(data["summary"]), *_tally_lines(counts, data["summary"]["misdirected"]), _purpose_line(data["initial_purpose"]),
              "", f"## 必ず見るもの {counts['must_utterances']} 発言（読み取り {counts['must']} 件）"]
     for number, said in enumerate(data["must"], start=1):
         others = f"（ほかの読み取り {said['other_readings']} 件は list）" if said["other_readings"] else ""
@@ -1988,7 +2002,7 @@ def show(book, name):
 def _show_lines(data):
     event, lines = data["event"], []
     if event["registered"]:
-        lines += [f"{event['id']}「{event['statement']}」", f"  登録済み（{dm.STATUS_LABELS[event['status']]}）"]
+        lines += [f"{event['id']}「{event['statement']}」", f"  登録済み（{_registered_label(event)}）"]
     else:
         lines += [f"{event['id']}{'' if data['current'] else '（いまは使っていない読み取り）'}",
                   f"  {KIND_LABELS[event['kind']]}・{EVENT_LABELS[event['event']]}：「{event['statement']}」"]
@@ -2071,12 +2085,9 @@ PLACES = {"store": "ACM_CANDIDATES_DIR", "devlog": "ACM_DEVLOG_DIR", "decisions"
 def _moment(text):
     """--as-of の日時。日付だけなら、その日の終わり。タイムゾーンが無ければ、この PC の時刻とみなす。"""
     try:
-        moment = datetime.fromisoformat(text)
+        return sources.parse_moment(text)
     except ValueError as e:
         raise CandidateError(f"日時は 2026-12-19 か 2026-12-19T10:30 の形で指定してください: {text!r}") from e
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        moment += timedelta(days=1, microseconds=-1)
-    return moment if moment.tzinfo else moment.astimezone()
 
 
 def _load_line(load):
@@ -2163,11 +2174,12 @@ def _command(args, out, ask):
         as_of = _moment(args.as_of) if args.as_of else None
         every, untouched, events = list_topics(book, as_of)
         items, summary = [i for i in every if not args.state or i["state"] in args.state], book.summary()
-        data = {"notice": NOT_REVIEWED, "as_of": as_of and as_of.isoformat(), "initial_purpose": None, "summary": summary,
+        initial = initial_purpose(book, as_of)
+        data = {"notice": NOT_REVIEWED, "as_of": as_of and as_of.isoformat(), "initial_purpose": initial, "summary": summary,
                 "counts": tally(every, events),
                 "untouched_registered": untouched, "topics": items,
                 "events": [event_json(e) for e in sorted(events.values(), key=lambda e: e.order) if as_of is None or e.at <= as_of]}
-        lines, code = _list_lines(summary, items, every, untouched, events, as_of, args.state), _attention(summary)
+        lines, code = _list_lines(summary, items, every, untouched, events, as_of, args.state, initial), _attention(summary)
     elif args.command == "review":
         data, events = review(book)
         lines, code = _review_lines(data, events), _attention(data["summary"])

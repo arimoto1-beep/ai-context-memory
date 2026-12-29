@@ -1,6 +1,6 @@
 """記憶の点検（MVP19。Dreaming の第1段階）。AI を呼ばない、読み取り専用の機械的な点検。
 
-    python -m ai_context_memory.audit --data-dir <記憶のディレクトリ> [--decisions <判断の記憶>] [--json]
+    python -m ai_context_memory.audit --data-dir <記憶のディレクトリ> [--decisions <判断の記憶>] [--devlog <会話の保存先>] [--json]
 
 点検は報告だけを行い、記憶を修正・削除・統合しない。ファイル・ディレクトリを作らず、書き換えない。
 AI（llm）も、対話（chat）も import しない。
@@ -11,6 +11,7 @@ AI（llm）も、対話（chat）も import しない。
 - 記憶の根拠（発言 ID の参照先があるか、参照先が利用者の発言か、根拠の文が参照先の本文にそのまま含まれるか、
   判断のプロジェクトと発言のプロジェクトが同じか）
 - 発言 ID の無い記憶（MVP18 までの記憶）の根拠の候補（本文の一致で探すだけで、確定しない。候補の数で分類する）
+- 会話から読み取った候補を人が承認した記録（MVP23）の出典（--devlog の会話の、その位置に、引用がそのままあるか）
 - 完全一致する重複
 - 長く残っている確認待ち・保留
 - 一時的な判断（時期の表現や「一時的に」などの語がある有効な判断）の経過日数（期限が過ぎたかは判断しない）
@@ -31,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import decisions as decision_memory
-from . import sources
+from . import devlog, intake, sources
 from .decisions import DecisionError
 from .memory import MemoryStoreError, load_memories
 from .structured_memory import (
@@ -92,6 +93,7 @@ LINK_DANGLING = "dangling"  # 発言 ID の参照先が会話原文に無い
 LINK_MISMATCH = "mismatch"  # 参照先はあるが、根拠の文が含まれない・発言者が利用者ではない・プロジェクトが違う
 LINK_UNCHECKED = "unchecked"  # 発言 ID はあるが、会話原文を読めないため確かめられない
 LINK_KINDS = (LINK_VERIFIED, LINK_DANGLING, LINK_MISMATCH, LINK_UNCHECKED)
+LINK_APPROVED = "approved_input"  # 利用者が承認の画面で書いて登録した（当初の目的など）。照らす発言は無い
 # 発言 ID の無い記憶は sources.MATCH_* で分類する（"legacy_none" など）
 
 UNVERIFIED = (
@@ -394,6 +396,68 @@ class Auditor:
             )
         return f"legacy_{kind}"
 
+    def _load_sayings(self):
+        """取り込んだ会話（D1 の保存先）の発言 {(セッション ID, 発言 ID): 記録}。指定が無いか、保存先が無ければ None。"""
+        path = self.paths.get("devlog")
+        if path is None:
+            self._file_status("devlog", "not_given")
+            return None
+        folder = Path(path) / devlog.INTAKE_DIR
+        if not folder.is_dir():
+            self._file_status("devlog", "missing")
+            return None
+        found = intake.scan(folder)
+        records = {(r["session_id"], r["utterance_id"]): r for r in found.records if r["source"] == devlog.SOURCE}
+        self._file_status("devlog", "broken" if found.problems else "ok", len(records))
+        if found.problems:
+            self.add("log_integrity", SEVERITY_ERROR, "devlog",
+                     f"取り込んだ会話に、読めない記録が {len(found.problems)} 件あります（acm-devlog verify で確かめてください）")
+        return records
+
+    def _check_candidates(self, state):
+        """会話の候補から承認した登録と終了の出典を、取り込んだ会話と照らす。指定が無ければ、確かめていないことを報告する。"""
+        found = {d["id"]: d for d in state["decisions"].values() if d["candidate"] and d["status"] != decision_memory.STATUS_REVERTED}
+        found.update((p["proposal_id"], p) for p in state["proposals"].values() if p.get("candidate"))
+        found = {k: row for k, row in found.items() if self.project is None or row["project"] == self.project}
+        sayings = self._load_sayings() if found or self.paths.get("devlog") else None
+        for name, row in found.items():
+            if sayings is None:
+                self._count_link("decision_candidates", LINK_UNCHECKED)
+            else:
+                self.check_candidate(f"decisions.{name}", row, sayings)
+        if found and sayings is None:
+            self.add("source", SEVERITY_WARNING, "decisions",
+                     f"会話の候補から承認した記録 {len(found)} 件の出典を、確かめていません（{'・'.join(list(found)[:5])}{' ほか' if len(found) > 5 else ''}。"
+                     "--devlog に、acm-devlog import の保存先を指定してください）")
+
+    def check_candidate(self, target, row, sayings):
+        """候補から承認した記録1件の出典。引用が、同じプロジェクトの発言の、その位置にそのままあることを確かめる。"""
+        candidate, found = row["candidate"], {}  # 見つかった問題 → 点検の名前
+        either = (sources.SPEAKER_USER, sources.SPEAKER_ASSISTANT)
+        quotes = [*((q, either[:1]) for q in candidate["evidence"]), *((q, either[1:]) for q in candidate["ai"])]
+        if row.get("nature_basis"):
+            quotes.append((row["nature_basis"], either))
+        ids = dict.fromkeys([candidate["utterance_id"], *(q["utterance_id"] for q, _ in quotes)])
+        records = {uid: sayings.get((candidate["session_id"], uid)) for uid in ids}
+        lost = [uid for uid, record in records.items() if record is None]
+        said = records[candidate["utterance_id"]]
+        if said and sources.parse_time(said["uttered_at"]) != sources.parse_time(row.get("uttered_at")):
+            found[f"述べた日時（{row.get('uttered_at')}）が、発言 {said['utterance_id']} の日時（{said['uttered_at']}）と違います"] = "source"
+        for uid, record in records.items():
+            if record and record["project"] != row["project"]:
+                found[f"判断のプロジェクト「{row['project']}」と、発言 {uid} のプロジェクト「{record['project']}」が違います"] = "project_mixing"
+        for quote, speakers in quotes:
+            uid, record = quote["utterance_id"], records[quote["utterance_id"]]
+            if record and record["content"][quote["start"]:quote["end"]] != quote["quote"]:
+                found[f"引用「{_short(quote['quote'])}」が、発言 {uid} のその位置にありません"] = "source"
+            if record and record["speaker"] not in speakers:
+                found[f"引用「{_short(quote['quote'])}」の発言 {uid} の発言者が違います（{record['speaker']}）"] = "source"
+        self._count_link("decision_candidates", LINK_DANGLING if lost else LINK_MISMATCH if found else LINK_VERIFIED)
+        for uid in lost:
+            self.add("source", SEVERITY_ERROR, target, f"出典の発言 {uid} が、取り込んだ会話にありません")
+        for problem, check in found.items():
+            self.add(check, SEVERITY_ERROR, target, problem)
+
     # --- 各層の記憶 ---
 
     def check_memories(self):
@@ -589,9 +653,14 @@ class Auditor:
         self._file_status("decisions", "ok", log["transactions"])
         decisions = [d for d in state["decisions"].values() if self.project is None or d["project"] == self.project]
         statements = {}
+        self._check_candidates(state)
         for decision in decisions:
             target = f"decisions.{decision['id']}"
-            if decision["status"] != decision_memory.STATUS_REVERTED:
+            if decision["status"] == decision_memory.STATUS_REVERTED or decision["candidate"]:
+                pass  # 候補から承認したものは、上で取り込んだ会話と照らした
+            elif decision["mode"] == decision_memory.MODE_CONFIRMED and not decision.get("utterance_id"):
+                self._count_link("decisions", LINK_APPROVED)
+            else:
                 self.check_link(
                     "decisions",
                     target,
@@ -604,7 +673,7 @@ class Auditor:
                     full_text=decision.get("utterance"),
                 )
             if decision["status"] in (decision_memory.STATUS_ACTIVE, decision_memory.STATUS_PENDING):
-                key = (decision["project"], sources.normalize_text(decision["statement"]))
+                key = (decision["project"], decision["kind"], sources.normalize_text(decision["statement"]))
                 statements.setdefault(key, []).append(decision["id"])
             if decision["status"] == decision_memory.STATUS_ACTIVE:
                 words = [w for w in TEMPORARY_EXPRESSIONS if w in decision["statement"] or w in (decision.get("utterance") or "")]
@@ -617,9 +686,10 @@ class Auditor:
                         target,
                         f"{basis}がある有効な判断です。登録から {age:.0f} 日" if age is not None else f"{basis}がある有効な判断です（登録日時が不明）",
                     )
-        for (project, _), ids in statements.items():
+        for (project, kind, _), ids in statements.items():
             if len(ids) > 1:
-                self.add("duplicate", SEVERITY_WARNING, f"decisions[{project}]", f"同じ内容の有効・確認待ちの判断があります（{' / '.join(ids)}）")
+                self.add("duplicate", SEVERITY_WARNING, f"decisions[{project}]",
+                         f"同じ内容の有効・確認待ちの{decision_memory.KIND_LABELS[kind]}があります（{' / '.join(ids)}）")
         for proposal in state["proposals"].values():
             if proposal["status"] != decision_memory.PROPOSAL_OPEN:
                 continue
@@ -908,12 +978,14 @@ def audit(paths, now=None, stale_days=DEFAULT_STALE_DAYS, project=None):
     return Auditor(paths, now=now, stale_days=stale_days, project=project).run()
 
 
-def paths_in(data_dir, decisions=None):
+def paths_in(data_dir, decisions=None, devlog_store=None):
     data_dir = Path(data_dir)
     paths = {name: data_dir / filename for name, filename in FILES.items()}
     paths["events"] = data_dir / "events"  # MVP22: 一次記憶のイベントのディレクトリ
     if decisions is not None:
         paths["decisions"] = Path(decisions)
+    if devlog_store is not None:
+        paths["devlog"] = Path(devlog_store)  # MVP23: 取り込んだ開発AIの会話（acm-devlog import の保存先）
     return paths
 
 
@@ -929,7 +1001,8 @@ LINK_LABELS = {
     LINK_VERIFIED: "発言 ID で確認",
     LINK_DANGLING: "参照先なし",
     LINK_MISMATCH: "参照先と不一致",
-    LINK_UNCHECKED: "会話原文が読めず未確認",
+    LINK_UNCHECKED: "会話の記録を読めず未確認",
+    LINK_APPROVED: "承認の画面で利用者が書いたもの（照らす発言は無い）",
     "legacy_unique": "ID なし・候補1行（未確定）",
     "legacy_same_text": "ID なし・同じ本文が複数（特定できない）",
     "legacy_multiple": "ID なし・候補が複数（特定できない）",
@@ -987,6 +1060,7 @@ def main(argv=None, out=None):
     )
     parser.add_argument("--data-dir", required=True, help="記憶のファイルがあるディレクトリ（既定値は無い）")
     parser.add_argument("--decisions", help="判断の記憶のファイル（既定は --data-dir の decisions.jsonl）")
+    parser.add_argument("--devlog", help="取り込んだ開発AIの会話の保存先（acm-devlog import の --store）。会話の候補から承認した判断の出典を照らす")
     parser.add_argument("--project", help="判断の点検を1つのプロジェクトに限る")
     parser.add_argument("--now", help="経過日数の基準の日時（ISO 8601、タイムゾーンつき。既定は現在）")
     parser.add_argument("--stale-days", type=int, default=DEFAULT_STALE_DAYS, help="長く残っているとみなす日数")
@@ -1000,7 +1074,7 @@ def main(argv=None, out=None):
             parser.error("--now はタイムゾーンつきの ISO 8601 の日時で指定してください")
     if not Path(args.data_dir).is_dir():
         parser.error(f"--data-dir がディレクトリではありません: {args.data_dir}")
-    report = audit(paths_in(args.data_dir, args.decisions), now=now, stale_days=args.stale_days, project=args.project)
+    report = audit(paths_in(args.data_dir, args.decisions, args.devlog), now=now, stale_days=args.stale_days, project=args.project)
     if args.json:
         out.write(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
     else:

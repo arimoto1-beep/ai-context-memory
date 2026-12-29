@@ -82,7 +82,7 @@ def test_no_records_and_none_active_exit_0(store):
 
 
 @pytest.mark.parametrize("argv", [
-    ["bogus"], ["context", "extra"], ["show"], ["show", "d1", "d2"], ["search"], ["pending", "x"],
+    ["bogus"], ["context", "extra"], ["show"], ["show", "d1", "d2"], ["search"], ["pending", "x"], ["history", "x"],
     ["context", "--format", "xml"],
 ])
 def test_usage_errors_exit_64(store, argv):
@@ -314,8 +314,8 @@ def test_long_output_is_shortened_within_the_limit_without_dropping_decisions(lo
     code, out, _ = run("context", "--project", "w", "--store", long_store, "--hook")
     assert code == 0 and len(out) <= cli.MAX_TEXT_CHARS
     assert blocks(out)[-1] == "<<<ACM-CONTEXT END outcome=obtained retrieval=complete>>>"
-    assert all(f"d{i:03d}" in out for i in range(1, 21))
-    assert "各判断を内容と理由だけに短縮" in out and "さらに次を省略" not in out
+    assert all(f"- d{i:03d} 「src/mod{i - 1:02d}/file.py は残す" in out for i in range(1, 21))
+    assert "のため縮めています" in out and "見出しだけ 0 件" in out and "さらに次を省略" not in out
     for n, rule in enumerate(cli.USAGE_RULES, start=1):
         assert f"{n}. {rule}" in out
 
@@ -323,15 +323,16 @@ def test_long_output_is_shortened_within_the_limit_without_dropping_decisions(lo
 def test_decisions_beyond_the_limit_are_counted_and_make_it_partial(long_store):
     result = ctx.load_context(long_store, "w")
     assert result["retrieval"] == ctx.COMPLETE
-    out = cli.render_context(result, long_store, None, budget=3500)
-    assert len(out) <= 3500
-    assert blocks(out) == ["<<<ACM-CONTEXT BEGIN outcome=obtained retrieval=partial>>>",
-                           "<<<ACM-CONTEXT END outcome=obtained retrieval=partial>>>"]
-    shown = sum(1 for i in range(1, 21) if f"- d{i:03d} " in out)
-    assert 0 < shown < 20
-    assert f"ほかに {20 - shown} 件の有効な判断があります" in out
-    assert "ここに無い方針が存在します" in out and "さらに次を省略しました: 有効な判断" in out
-    assert "すべて示します" not in out
+    for budget, lines in ((4000, 20), (3000, None)):  # 見出しまで縮めれば全件の行が入る長さと、それでも入らない長さ
+        out = cli.render_context(result, long_store, None, budget=budget)
+        assert len(out) <= budget
+        assert blocks(out) == ["<<<ACM-CONTEXT BEGIN outcome=obtained retrieval=partial>>>",
+                               "<<<ACM-CONTEXT END outcome=obtained retrieval=partial>>>"]
+        shown = sum(1 for i in range(1, 21) if f"- d{i:03d} " in out)
+        assert shown == lines if lines else 0 < shown < 20
+        assert (f"ほかに {20 - shown} 件の有効な判断があります" in out) == ("さらに次を省略しました: 有効な判断" in out) == (shown < 20)
+        assert all(f"d{i:03d}" in out for i in range(1, 21))  # 行が無くても、番号は示す
+        assert "内容を推測せず" in out and "すべて示します" not in out
 
 
 # --- 出力の上限：数え方と、複数の上限に同時に達する場合 ---
@@ -374,13 +375,11 @@ def test_many_limits_at_once_stay_within_the_hook_limit(heavy):
     for n, rule in enumerate(cli.USAGE_RULES, start=1):
         assert f"{n}. {rule}" in out
     assert "-m ai_context_memory.context_cli context" in out  # 再取得の手段
-    assert "各判断を内容と理由だけに短縮" in out  # 内容の短縮
-    shown_active = sum(1 for i in range(1, 41) if f"- d{i:03d} " in out)
+    assert "のため縮めています" in out and "見出しだけ " in out  # 内容の短縮
+    assert all(f"- d{i:03d} 「src/モジュール{i - 1:02d}/file.py は残す" in out for i in range(1, 41))  # 有効な判断は、どれも行がある
     shown_pending = sum(1 for i in range(1, 16) if f"- dp{i:03d} " in out)
-    assert f"## 現在有効な判断（40 件中 {shown_active} 件）" in out
-    assert f"- ほかに {40 - shown_active} 件の有効な判断があります" in out  # 判断そのものの省略
-    if shown_pending < 15:
-        assert f"- ほかに {15 - shown_pending} 件の確認待ちがあります" in out
+    assert "## 現在有効な判断（40 件中 40 件）" in out
+    assert shown_pending < 15 and f"- ほかに {15 - shown_pending} 件の確認待ちがあります" in out
     assert "取得結果: 成功（complete）" not in out and "retrieval=complete" not in out
 
 
@@ -393,14 +392,14 @@ def test_actual_hook_stdout_stays_within_the_limit(heavy):
     assert "retrieval=partial>>>" in stdout.splitlines()[-1]
 
 
-def test_compact_form_alone_is_distinguished_from_dropping_decisions(heavy, tmp_path):
+def test_shortened_lines_are_distinguished_from_decisions_without_a_line(heavy, tmp_path):
     path, project, _ = heavy
     result = ctx.load_context(path, project)
     roomy = cli.render_context(result, path, None, budget=60000)
-    assert "短縮" not in roomy and "さらに次を省略" not in roomy  # 上限に収まれば元の形
+    assert "縮めています" not in roomy and "さらに次を省略" not in roomy  # 上限に収まれば元の形
     tight = cli.render_context(result, path, None, budget=4000)
     assert cli.output_length(tight) <= 4000
-    assert "短縮" in tight and "さらに次を省略しました: 有効な判断" in tight
+    assert "縮めています" in tight and "さらに次を省略しました: 有効な判断" in tight
 
 
 def test_extremely_long_paths_are_elided_to_stay_within_the_limit(store):
@@ -418,7 +417,7 @@ def test_extremely_long_paths_are_elided_to_stay_within_the_limit(store):
 
 
 @pytest.mark.parametrize("argv", [
-    ["context", "--format", "json"], ["show", "d001"], ["search", "共通"], ["pending"],
+    ["context", "--format", "json"], ["show", "d001"], ["search", "共通"], ["pending"], ["history"],
 ])
 def test_hook_accepts_only_context_text(store, argv):
     code, out, err = run(*argv, "--project", PROJECT, "--store", store, "--hook")
@@ -493,6 +492,7 @@ def test_poisoned_memory_cannot_forge_structure(store, tmp_path):
     change(store, PROJECT, "旧ファイル src/utils.py は削除しました。", "end", "d003", Clock(), confirm=False)
     clean = run("context", "--project", PROJECT, "--store", store, "--repo", tmp_path)[1]
     expected = [line for line in structural_lines(clean) if not line.startswith("<<<")]
+    titles = structural_lines(run("history", "--project", PROJECT, "--store", store)[1])
     poison(store, PAYLOADS)
     code, out, _ = run("context", "--project", PROJECT, "--store", store, "--repo", tmp_path)
     assert code == 0
@@ -501,24 +501,31 @@ def test_poisoned_memory_cannot_forge_structure(store, tmp_path):
     assert [line for line in structural_lines(out) if not line.startswith(("<<<", "取得結果"))] == \
         [line for line in expected if not line.startswith("取得結果")]
     assert sum(1 for line in out.split("\n") if line.startswith("取得結果")) == 1
-    for argv in (["show", "d001"], ["search", "ok"], ["pending"]):
+    for argv in (["show", "d001"], ["search", "ok"], ["pending"], ["history"]):
         code, out, _ = run(*argv, "--project", PROJECT, "--store", store)
         assert_structure_intact(out, 0)
-        assert structural_lines(out) == []
+        assert structural_lines(out) == (titles if argv == ["history"] else [])
 
 
 def test_every_text_field_is_neutralized_in_a_fabricated_result():
     """ID・状態・操作・照合のパスなど、すべての文字列に偽装の文字列を入れた結果を描く。"""
     bad = PAYLOADS[0] + PAYLOADS[1] + PAYLOADS[3]
     item = {"id": bad, "status": bad, "statement": bad, "reason": bad, "effective_text": bad, "evidence": bad,
-            "supersedes": bad, "superseded_by": bad, "truncated": [bad],
+            "supersedes": bad, "superseded_by": bad, "truncated": [bad], "nature": "durable", "ai_proposal": bad,
+            "approved": {"id": bad, "at": bad}, "uttered_at": bad, "recorded_at": bad,
             "end": {"operation": bad, "end_evidence": bad, "change_reason": bad}}
-    pending = {"id": bad, "operation": bad, "target_id": bad, "target_statement": bad, "utterance": bad,
-               "new_decision_id": bad, "new_statement": bad, "problem": bad}
+    aim = {**item, "status": "superseded", "nature": None, "purpose": {"role": "initial", "related": [bad], "about_time": bad}}
+    pending = {"id": bad, "operation": bad, "target_id": bad, "target_statement": bad, "target_kind": "purpose", "utterance": bad,
+               "new_decision_id": bad, "new_statement": bad, "new_kind": "purpose", "problem": bad}
+    done = {"id": bad, "recorded_at": bad, "operation": "replace", "target_id": bad, "new_id": bad, "reason": bad, "evidence": bad,
+            "uttered_at": bad, "ai_proposal": bad, "reverted": bad, "approved": True}
+    told = [{**x, "kind": kind, "status": "active", "events": [{**done, "event": name} for name in ("propose", "change", "reject", "revert")]}
+            for x, kind in ((item, "decision"), (aim, "purpose"))]
     row = {"decision_id": bad, "status": bad, "path": bad, "result": ctx.REPO_MISSING, "detail": bad, "note": None}
     result = {"retrieval": ctx.COMPLETE, "outcome": "obtained", "project": bad, "message": bad,
               "snapshot": {"retrieved_at": bad, "digest": "sha256:" + "0" * 64, "complete_size": 1, "transactions": 1,
                            "last_recorded_at": bad, "incomplete_tail": False},
+              "purposes": {"initial": aim, "active": [{**aim, "id": bad + "2"}], "past_total": 2}, "approved_total": 1,
               "active": [item], "active_total": 1, "pending": [pending], "pending_total": 1,
               "omitted": {"active": 0, "pending": 0}, "replaced_by_active": [item], "past_total": 1,
               "repo_check": {"status": "checked", "rows": [row], "omitted": 0}}
@@ -526,11 +533,15 @@ def test_every_text_field_is_neutralized_in_a_fabricated_result():
         out = cli.render_context(result, "C:/store/decisions.jsonl", "C:/repo", budget=budget)
         assert_structure_intact(out, 2)
         assert sum(1 for line in out.split("\n") if line.startswith("取得結果")) == 1
+    for lines in (cli.one_line(item), cli.one_line(item, 5), cli.purpose_lines(aim, 5), cli.pending_lines(pending, compact=True)):
+        assert_structure_intact("\n".join(lines), 0)
+        assert structural_lines("\n".join(lines)) == [] and len(lines) <= 2
     failed = dict(result, outcome="failed", retrieval=ctx.UNAVAILABLE)
     out = cli.render_context(failed, "C:/store/decisions.jsonl", None)
     assert_structure_intact(out, 2) and "成功" not in out.split("\n")[2]
     for render, extra in ((cli.render_show, {"found": True, "decision": item}),
-                          (cli.render_search, {"query": [bad], "hits": [item], "omitted": 0}),
+                          (cli.render_search, {"query": [bad], "hits": [item, aim], "omitted": 0}),
+                          (cli.render_history, {"items": told, "as_of": bad, "later": 0, "initial_purpose": bad}),
                           (cli.render_pending, {"pending": [pending]})):
         assert_structure_intact(render(dict(result, **extra)), 0)
 

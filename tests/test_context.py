@@ -97,16 +97,16 @@ def test_complete_returns_active_decisions_of_the_project_only(store):
     assert "subaru" not in str(result)
 
 
-def test_partial_when_active_decisions_exceed_the_limit(tmp_path):
+def test_active_decisions_are_not_limited_by_number(tmp_path):
+    """MVP23 の D3 まで：20 件を超えると、更新の古い判断（基本方針）から渡らなかった。"""
     path = tmp_path / "decisions.jsonl"
     clock = Clock()
     for i in range(25):
         add(path, "big", f"モジュール{i:02d}ではログを必ず出力します。", f"モジュール{i:02d}ではログを必ず出力する", clock)
     result = ctx.load_context(path, "big")
-    assert result["retrieval"] == ctx.PARTIAL
-    assert len(result["active"]) == dm.MAX_ACTIVE_DECISIONS and result["active_total"] == 25
-    assert result["omitted"]["active"] == 5
-    assert "ここに無い方針が存在します" in result["message"]
+    assert result["retrieval"] == ctx.COMPLETE and result["active_total"] == 25 > dm.MAX_ACTIVE_DECISIONS
+    assert [d["id"] for d in result["active"]] == [f"d{i:03d}" for i in range(1, 26)]
+    assert result["omitted"] == {"active": 0, "pending": 0} and "25 件をすべて示します" in result["message"]
 
 
 def test_partial_when_pending_changes_exceed_the_limit(tmp_path):
@@ -339,11 +339,12 @@ def test_obtained_does_not_mean_every_policy_was_obtained(tmp_path, store):
     assert ctx.NOT_ABSENCE in ctx.load_context(store, "no-such-project")["message"]
     path = tmp_path / "decisions.jsonl"
     clock = Clock()
-    for i in range(21):
+    for i in range(11):
         add(path, "big", f"モジュール{i:02d}ではログを必ず出力します。", f"モジュール{i:02d}ではログを必ず出力する", clock)
+        change(path, "big", f"モジュール{i:02d}ではログを必ず出力する方針は終わりです。", "end", f"d{i + 1:03d}", clock, confirm=False)
     partial = ctx.load_context(path, "big")
     assert partial["outcome"] == "obtained" and partial["retrieval"] == ctx.PARTIAL
-    assert "ここに無い方針が存在します" in partial["message"]
+    assert "一部だけを示します（有効な判断 11 件中 11 件、確認待ち 11 件中 10 件）" in partial["message"]
 
 
 def test_incomplete_tail_is_reported_and_only_completed_records_are_used(store):

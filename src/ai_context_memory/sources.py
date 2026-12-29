@@ -32,7 +32,7 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 RECORD_FORMAT = 2
 SPEAKER_USER = "user"
@@ -107,6 +107,17 @@ def parse_time(value):
     except ValueError:
         return None
     return moment if moment.tzinfo is not None else None
+
+
+def parse_moment(text):
+    """利用者が指定した日時（2026-12-19 か 2026-12-19T10:30）。日付だけなら、その日の終わり。時差が無ければ、この PC の時刻とみなす。
+
+    読めなければ ValueError。記録の中の日時には使わない（時差の無い記録を、推測で読まないため）。
+    """
+    moment = datetime.fromisoformat(text)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        moment += timedelta(days=1, microseconds=-1)
+    return moment if moment.tzinfo else moment.astimezone()
 
 
 def normalize_text(text):
