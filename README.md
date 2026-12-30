@@ -39,7 +39,7 @@ ai-context-memory bind-mirrors --apply --plan <計画の指紋>        # 対応�
 
 **D3 の段階2（2026-12-29 に実装）**：判断のログに、人の承認・方針の性質・目的・候補の出典を書けるようにし、開発AI へ渡す判断の 20 件の上限をなくしました。目的と判断の履歴 `acm-context history` も見られます。詳しくは [docs/ledger.md](docs/ledger.md) にあります。
 
-**D3 の段階3（2026-12-29 に実装。独立レビューで見つかった重大な2件を、同じ日に直した）**：会話から AI が読み取った候補を、人が確かめて承認し、判断のログに登録する、確認専用の起動 `ai-context-memory review`（[使い方](#候補の承認ai-context-memory-review)）。AI は呼びません。承認していない候補は登録されず、すべての候補を確かめる必要もありません（[docs/approval.md](docs/approval.md)）。
+**D3 の段階3（2026-12-29 に実装。独立レビューで見つかった重大な2件を直し、2026-12-30 の独立再レビューの判定は YES）**：会話から AI が読み取った候補を、人が確かめて承認し、判断のログに登録する、確認専用の起動 `ai-context-memory review`（[使い方](#候補の承認ai-context-memory-review)）。AI は呼びません。承認していない候補は登録されず、すべての候補を確かめる必要もありません（[docs/approval.md](docs/approval.md)）。
 
 ## MVP21（記憶の所属管理とメンバー ID の基盤）
 
