@@ -1547,6 +1547,42 @@ def test_a_message_said_to_be_misdirected_needs_its_own_approval(room):
     assert "[確認] この発言は「宛先違い」とされています" in room.cli("list")[1] and room.json("list")["counts"]["approved_misdirected"] == 1
 
 
+@pytest.mark.parametrize("event", ["change", "withdraw", "decline", "decide", "affirm"])
+def test_the_screen_opens_when_an_approved_message_is_later_called_misdirected(room, event):
+    """承認した発言が、読み直しで文も変わり、「宛先違い」ともされたとき。登録した判断に触れているのは、それを受けた後の発言だけになる。"""
+    said, later, wrong = "印の形は丸にします", "印の形について、もう1つあります", "さきほどの、印の形の発言は、別の件への宛先違いでした"
+
+    def reads(shape):
+        return {**READS, said: [{"statement": shape}], later: [{"event": event, "statement": "印の形の、その後。", "follows": [said]}]}
+    talk = Talk(S2, "2026-12-19T00:00")
+    for line in (said, later, wrong):
+        talk.turn(line)
+    room.load(talk).run(Reader(reads("印は丸。")))
+    room.approve("印は丸。")
+    room.configure(model="model-second")
+    assert room.run(Reader(reads("印は丸と四角。"), misdirected=[(said, "宛先違いでした")]), "--redo")[0] == 0
+    before, shown = room.log(), room.type("/review all", "exit")
+    if event in cand.ENDING:
+        assert room.must()["印の形の、その後。"] == ["registered"] and shown.count("  登録済みの判断 d003（有効）：「印は丸。」\n") == 2  # 始めたときと、/review all
+    else:
+        assert "印の形の、その後。" not in room.must() and "\nd003（有効）「印は丸。」\n" in shown.split("## 登録済みの判断に関係する決定 1 件")[1]
+    assert room.cli("review")[0] == 0 and room.log() == before
+
+
+def test_the_screen_goes_on_when_only_a_misdirected_message_is_left(room):
+    """画面での取り消しと却下で、判断に触れているのが「宛先違い」とされた発言だけになったとき。書いた直後の案内も、次の起動も、止まらない。"""
+    room.decide("印の数は3つにする。", number=3)
+    talk_more(room, {"印の数の決まりは、もう使いません": [{"event": "withdraw", "statement": "印の数を決めない。"}]})
+    done = room.approve("印の数を決めない。", "end", "d003")
+    talk = Talk(S3, "2026-12-20T00:00")
+    talk.turn("印の数は5つに変えます")
+    talk.turn("さきほどの、印の数の発言は、別の件への宛先違いでした")
+    room.load(talk).run(Reader({"印の数は5つに変えます": [{"event": "change", "statement": "印の数は5つ。", "follows": ["d003"]}]}, misdirected=[("印の数は5つに変えます", "宛先違いでした")]))
+    shown = room.type(f"/revert {re.search(r'/revert (dc[0-9]+)', done)[1]}", OK, "/reject dp001", OK)
+    assert room.status()["d003"] == "active" and room.verdicts() == {} and room.must()["印の数は5つ。"] == ["misdirected", "registered"]
+    assert shown.count("必ず見るものは、残り 3 発言です（/review）") == 2 and "  登録済みの判断 d003（有効）：「印の数は3つにする。」\n" in room.type("exit")
+
+
 def test_a_purpose_not_read_as_that_of_the_project_needs_its_own_approval(room):
     talk_more(room, {"この作業の目的は速さです": [{"kind": "purpose", "level": "task", "statement": "速くする。"}]})
     shown = room.type(f"/approve {room.key('速くする。')} {room.key(FORM)}", f"/approve {room.key('速くする。')}")

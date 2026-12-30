@@ -1109,7 +1109,7 @@ def shifted(event, events, state, verdict):
 
     def told(key):
         known = events[key].registered
-        return (key in seen or (known.get("candidate") or {}).get("id") in seen  # 「承認しない」では、見せた候補の ID も seen に入る
+        return (key in seen or (known.get("candidate") or {}).get("id") in seen  # 「承認しない」では、そのとき関係していた候補の ID も seen に入る（文面に出ないものもある）
                 or (key not in ending and _when(known["recorded_at"]) >= _when(verdict["at"])))
     changed = [a for a in verdict["approvals"] if a["target"] in a["about"]] if not closed_later(verdict) else []
     held = any(about & {a["target"], a["decision"]} for a in changed)
@@ -2173,6 +2173,11 @@ def _verdict_lines(verdict):
     return [f"  人が「承認しない」としました（{verdict['review']}・{_local(sources.parse_time(verdict['at']))}）{memo}"]
 
 
+def _item(topic, events, state):
+    """一覧の1項目と、その経緯（ID を、発言の順に）。"""
+    return {**topic_json(topic, events, state), "history": sorted(state.history(topic.id), key=lambda k: events[k].order)}
+
+
 def list_topics(book, as_of=None):
     """一覧。(項目のリスト, 会話で触れていない登録済みの判断の件数, ID → できごと)。触れていないものは、項目に入れず件数だけにする。"""
     events, state = book.state(as_of)
@@ -2181,8 +2186,7 @@ def list_topics(book, as_of=None):
         if events[topic.id].registered and topic.id not in state.near:
             untouched += 1
         else:
-            history = sorted(state.history(topic.id), key=lambda k: events[k].order)
-            items.append({**topic_json(topic, events, state), "history": history})
+            items.append(_item(topic, events, state))
     order = list(STATE_LABELS)
     items.sort(key=lambda i: (order.index(i["state"]), events[i["id"]].order))
     return items, untouched, events
@@ -2320,6 +2324,9 @@ def review(book):
     loose = [{"id": k, "topics": places[k]} for k in in_order(places)]
     shown = {k for m in must for r in m["readings"] for k in (*r["topics"], *r["registered"], *(k for k in r.get("again", ()) if k in by_id))}
     shown |= {k for r in related for k in (r["registered"], *r["topics"])} | {k for r in loose for k in r["topics"]}
+    # 触れているのが「宛先違い」とされた発言だけの、登録済みの判断。会話で触れていないものに数えるので、一覧の項目には無い。
+    # それでも、必ず見るものの相手や、関係する決定の見出しには出る（宛先違いが無かったものとして求めるため）ので、ここで足す
+    by_id.update({k: _item(state.topics[k], events, state) for k in shown - by_id.keys()})
     used = {k for i in shown for k in (*by_id[i]["events"], *by_id[i]["about"], *(n["event"] for n in by_id[i]["notes"]))}
     data = {"notice": NOT_REVIEWED, "initial_purpose": initial_purpose(book), "summary": book.summary(), "counts": tally(items, events),
             "must": must, "related": related, "loose": loose,

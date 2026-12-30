@@ -26,7 +26,7 @@ from . import devlog, intake
 from .confirmation import with_code
 from .locking import LockBusy
 
-MAX_AT_ONCE = 10  # 1回の y で扱う候補の数
+MAX_AT_ONCE = 10  # 1回の承認で扱う候補の数
 NEAR_STATEMENT = 0.3  # 文が近いとみなす境目（続いた2文字の組の重なり）。並べて見せるためだけに使い、登録してよいかは決めない
 MAX_NEAR = 5  # 文が近いものとして見せる、登録済みの判断の数
 
@@ -152,7 +152,7 @@ def clean(text, name):
 class _View:
     """候補の状態。1件分の準備の中で使い回す。
 
-    ahead は、同じ y で先に登録するイベント。もう登録したものとして計算するので、まとめて承認するときも、1件ずつ承認するときと同じ確認になる。
+    ahead は、同じ承認で先に登録するイベント。もう登録したものとして計算するので、まとめて承認するときも、1件ずつ承認するときと同じ確認になる。
     """
 
     def __init__(self, book, ahead=()):

@@ -17,6 +17,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1558,6 +1559,52 @@ def test_a_misdirected_message_from_which_nothing_was_read_is_counted(place):
     assert place.json("status")["misdirected"] == [{"session_id": S1, "utterance_id": "u001", "read": False}]  # 読み取りのある発言は、数えない
     assert all("・「宛先違い」とされた発言 1 件（status。うち、何も読み取っていないもの 1 件）\n" in place.cli(name)[1] for name in ("list", "review"))
     assert re.search(r"\n- \[「宛先違い」とされた発言\] .+「記録は消さないことを原則とします…」 セッション .+ 発言 u001：何も読み取っていません\n", place.cli("status")[1])
+
+
+@pytest.mark.parametrize("event, beside", [("change", False), ("withdraw", False), ("decline", False), ("change", True)])
+def test_a_registered_decision_touched_only_by_a_misdirected_message_is_shown_with_it(place, event, beside):
+    """「宛先違い」とされた発言だけが、登録済みの判断に触れているとき。その判断は、会話で触れていないものに数えるが、見る理由になるので、一緒に並べる。
+    ほかの発言も触れているとき（beside）と、同じ見え方になる。"""
+    late = "いまの発言は、別のプロジェクト宛てでした"
+    place.decide("保存期間は30日とする。")
+    place.decide("色は赤とする。", number=2)
+    words = {KEEP: [{"event": "affirm", "follows": ["d001"]}], CHANGE: [{"event": event, "follows": ["d001"]}]}
+    talk = Talk()
+    for word in (*list(words)[not beside:], late):
+        talk.turn(word)
+    place.load(talk)
+    before = tree(place.folder / "memory")
+    place.run(Reader(words, misdirected=[(CHANGE, late)]))
+    data, (code, text) = shown_in_review(place), place.cli("review")
+    (said,) = data["must"]
+    assert code == 0 and [(r["why"], r["registered"]) for r in said["readings"]] == [(["misdirected", "registered"], ["d001"])]
+    assert "  登録済みの判断 d001（有効）：「保存期間は30日とする。」\n" in text and "d002" not in text
+    assert len({frozenset(t) for t in data["topics"]}) == 1  # JSON の項目の形は、どれも同じ
+    assert f"\n会話で触れていない登録済みの判断 {2 - beside} 件\n" in place.cli("list")[1] and tree(place.folder / "memory") == before
+
+
+def test_whatever_the_review_names_is_shown_with_it():
+    """でたらめな関係・「宛先違い」・前の承認でも、見る理由や、関係する決定の見出しに出した登録済みの判断は、必ず一緒に並ぶ（欠けると、画面が開けない）。"""
+    seen = Counter()
+    for seed in range(900):
+        rng, log = random.Random(seed), {"status": "active", "recorded_at": BASE.isoformat()}
+        told = {"at": BASE, "utterance_id": "u", "quote": "宛先違い", "line": "宛先違い", "start": 0, "end": 4, "places": 1}
+        events = [replace(ev(key, 0, "decide"), registered=log) for key in ("d1", "d2")]
+        for n in range(rng.randint(2, 4)):
+            some = [e.id for e in events][rng.choice((0, 2, 2)):]  # 会話の発言だけを受けたものを、多めにする
+            made = ev(f"e{n}", 1 + n, rng.choice(list(cand.EVENT_LABELS)), rng.sample(some, min(len(some), rng.randint(0, 2))), rng.sample(some, min(len(some), rng.randint(0, 1))))
+            events.append(replace(made, misdirected=told if rng.random() < 0.6 else None))
+        by_id, marks = {e.id: e for e in events}, {e.id: rng.choice(("approved", "lapsed", "lapsed", None)) for e in events[2:]}
+        state = cand.compute(events, **{mark: {k: [rng.choice(("d1", "d2"))] for k, m in marks.items() if m == mark} for mark in ("approved", "lapsed")})
+        book = SimpleNamespace(project=PROJECT, state=lambda as_of=None: (by_id, state), before=lambda *args: None, summary=dict,
+                               ledger=SimpleNamespace(at=lambda as_of=None: []))
+        data, _ = cand.review(book)
+        topics = {t["id"]: t for t in data["topics"]}
+        for where, named in (("must", {k for m in data["must"] for r in m["readings"] for k in r["registered"]}), ("related", {r["registered"] for r in data["related"]})):
+            assert all(topics[k]["statement"] == by_id[k].statement for k in named), seed
+            seen[where] += len(named)
+            seen[where, "only misdirected"] += len(named - state.near.keys())
+    assert min(seen.values()) > 10 and len(seen) == 4, seen
 
 
 def test_a_decision_that_may_conflict_is_neither_resolved_nor_hidden(place):
